@@ -22,6 +22,9 @@ from app.modules.helpers.schemas import (
 )
 from app.modules.helpers.service import HelperService
 from app.modules.notifications.push import get_push_provider
+from app.modules.payments.router import _get_service as _get_payment_service
+from app.modules.payments.schemas import HelperBankAccountResponse, SetHelperBankAccountRequest
+from app.modules.payments.service import PaymentService
 from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -41,11 +44,13 @@ def _get_service(
 def _get_booking_service(
     db: Annotated[AsyncSession, Depends(get_db)],
     settings: Annotated[Settings, Depends(get_settings)],
+    payment_service: Annotated[PaymentService, Depends(_get_payment_service)],
 ) -> BookingService:
     return BookingService(
         db=db,
         push_provider=get_push_provider(),
         conflict_buffer_minutes=settings.BOOKING_CONFLICT_BUFFER_MINUTES,
+        payment_service=payment_service,
     )
 
 
@@ -74,6 +79,28 @@ async def update_my_helper_profile(
     """Update the authenticated helper's skills, radius, availability, bio, and certifications."""
     return await service.update_helper_profile(
         user_id=_parse_user_id(current_user),
+        payload=payload,
+    )
+
+
+@router.get("/me/bank-account", response_model=HelperBankAccountResponse, status_code=200)
+async def get_my_bank_account(
+    current_user: Annotated[TokenPayload, Depends(get_current_user)],
+    payment_service: Annotated[PaymentService, Depends(_get_payment_service)],
+) -> HelperBankAccountResponse:
+    """Return the authenticated helper's masked Nigerian payout bank account."""
+    return await payment_service.get_helper_bank_account(helper_id=_parse_user_id(current_user))
+
+
+@router.put("/me/bank-account", response_model=HelperBankAccountResponse, status_code=200)
+async def set_my_bank_account(
+    payload: SetHelperBankAccountRequest,
+    current_user: Annotated[TokenPayload, Depends(get_current_user)],
+    payment_service: Annotated[PaymentService, Depends(_get_payment_service)],
+) -> HelperBankAccountResponse:
+    """Verify and link a helper's Nigerian NUBAN bank account for automatic payouts."""
+    return await payment_service.set_helper_bank_account(
+        helper_id=_parse_user_id(current_user),
         payload=payload,
     )
 

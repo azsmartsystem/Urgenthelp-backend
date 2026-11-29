@@ -1,0 +1,621 @@
+"""Payments module service — per-booking checkout, webhook processing, payouts, and refunds.
+
+No HTTP awareness here. Receives typed inputs, returns typed outputs.
+"""
+
+import json
+import uuid
+from datetime import UTC, datetime
+from typing import cast
+
+import structlog
+from app.core.exceptions import (
+    BookingNotFoundError,
+    BookingStateError,
+    ForbiddenError,
+    HelperPayoutAccountRequiredError,
+    InactiveUserError,
+    InvalidWebhookSignatureError,
+    PaymentAlreadyCompletedError,
+    PaymentFailedError,
+    PaymentNotFoundError,
+    PaymentRequiredError,
+    UserNotFoundError,
+)
+from app.modules.bookings.model import Booking
+from app.modules.helpers.model import HelperProfile
+from app.modules.payments.gateway import (
+    PaymentGateway,
+    calculate_customer_checkout_amounts,
+    is_paystack_webhook_event,
+    verify_paystack_signature,
+)
+from app.modules.payments.model import Payment, Payout
+from app.modules.payments.schemas import (
+    BankResponse,
+    BookingPaymentSummaryResponse,
+    HelperBankAccountResponse,
+    InitiatePaymentResponse,
+    PaginatedPayoutsResponse,
+    PaymentDetailResponse,
+    PaymentProvider,
+    PaymentStatus,
+    PayoutResponse,
+    PayoutStatus,
+    SetHelperBankAccountRequest,
+    WebhookAckResponse,
+)
+from app.modules.users.model import User
+from sqlalchemy import func, select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+logger = structlog.get_logger(__name__)
+
+_PAYABLE_BOOKING_STATUSES: frozenset[str] = frozenset({"accepted", "en_route", "in_progress"})
+
+
+class PaymentService:
+    """Encapsulates direct per-booking escrow payments, Paystack webhooks, and helper payouts."""
+
+    def __init__(
+        self,
+        db: AsyncSession,
+        gateway: PaymentGateway,
+        *,
+        paystack_secret_key: str,
+        commission_rate: float = 0.10,
+    ) -> None:
+        self._db = db
+        self._gateway = gateway
+        self._paystack_secret_key = paystack_secret_key
+        self._commission_rate = commission_rate
+
+    # ─── Helpers ──────────────────────────────────────────────────────────────
+
+    async def _get_active_user(
+        self,
+        user_id: uuid.UUID,
+        *,
+        required_role: str | None = None,
+    ) -> User:
+        result = await self._db.execute(select(User).where(User.id == user_id))
+        user = result.scalar_one_or_none()
+        if user is None:
+            raise UserNotFoundError(context={"user_id": str(user_id)})
+        if not user.is_active:
+            raise InactiveUserError(context={"user_id": str(user_id)})
+        if required_role is not None and user.role != required_role:
+            raise ForbiddenError(
+                detail=f"Only {required_role} accounts can perform this action.",
+                context={"user_id": str(user_id), "role": user.role},
+            )
+        return user
+
+    @staticmethod
+    def _to_payment_detail(payment: Payment) -> PaymentDetailResponse:
+        return PaymentDetailResponse(
+            id=payment.id,
+            booking_id=payment.booking_id,
+            customer_id=payment.customer_id,
+            reference=payment.reference,
+            provider=cast(PaymentProvider, payment.provider),
+            currency=payment.currency,
+            status=cast(PaymentStatus, payment.status),
+            amount_kobo=payment.amount_kobo,
+            customer_fee_kobo=payment.customer_fee_kobo,
+            total_charged_kobo=payment.total_charged_kobo,
+            platform_commission_kobo=payment.platform_commission_kobo,
+            helper_payout_kobo=payment.helper_payout_kobo,
+            authorization_url=payment.authorization_url,
+            gateway_reference=payment.gateway_reference,
+            paid_at=payment.paid_at,
+            refunded_at=payment.refunded_at,
+            created_at=payment.created_at,
+            updated_at=payment.updated_at,
+        )
+
+    @staticmethod
+    def _to_payout_response(payout: Payout) -> PayoutResponse:
+        return PayoutResponse(
+            id=payout.id,
+            payment_id=payout.payment_id,
+            booking_id=payout.booking_id,
+            helper_id=payout.helper_id,
+            amount_kobo=payout.amount_kobo,
+            amount_ngn=round(payout.amount_kobo / 100.0, 2),
+            transfer_reference=payout.transfer_reference,
+            transfer_code=payout.transfer_code,
+            status=cast(PayoutStatus, payout.status),
+            failure_reason=payout.failure_reason,
+            settled_at=payout.settled_at,
+            created_at=payout.created_at,
+            updated_at=payout.updated_at,
+        )
+
+    # ─── Bank Accounts ────────────────────────────────────────────────────────
+
+    async def list_banks(self) -> list[BankResponse]:
+        """List supported Nigerian banks from the payment gateway."""
+        banks = await self._gateway.list_banks()
+        return [BankResponse(name=b.name, code=b.code, slug=b.slug) for b in banks]
+
+    async def set_helper_bank_account(
+        self,
+        helper_id: uuid.UUID,
+        payload: SetHelperBankAccountRequest,
+    ) -> HelperBankAccountResponse:
+        """Verify a helper's Nigerian NUBAN bank account and register a transfer recipient."""
+        await self._get_active_user(helper_id, required_role="helper")
+        resolved = await self._gateway.resolve_bank_account(
+            account_number=payload.account_number,
+            bank_code=payload.bank_code,
+        )
+        recipient_code = await self._gateway.create_transfer_recipient(
+            name=resolved.account_name,
+            account_number=resolved.account_number,
+            bank_code=payload.bank_code,
+        )
+
+        res = await self._db.execute(
+            select(HelperProfile).where(HelperProfile.user_id == helper_id)
+        )
+        profile = res.scalar_one_or_none()
+        if profile is None:
+            profile = HelperProfile(user_id=helper_id)
+            self._db.add(profile)
+
+        profile.bank_code = payload.bank_code
+        profile.bank_name = payload.bank_name
+        profile.account_number_last4 = resolved.account_number[-4:]
+        profile.account_name = resolved.account_name
+        profile.paystack_recipient_code = recipient_code
+
+        await self._db.commit()
+        await self._db.refresh(profile)
+
+        logger.info(
+            "helper_bank_account_verified",
+            helper_id=str(helper_id),
+            bank_code=payload.bank_code,
+            account_last4=profile.account_number_last4,
+        )
+        return HelperBankAccountResponse(
+            is_verified=True,
+            bank_code=profile.bank_code,
+            bank_name=profile.bank_name,
+            account_number_last4=profile.account_number_last4,
+            account_name=profile.account_name,
+        )
+
+    async def get_helper_bank_account(self, helper_id: uuid.UUID) -> HelperBankAccountResponse:
+        """Return the helper's masked payout bank account verification status."""
+        await self._get_active_user(helper_id, required_role="helper")
+        res = await self._db.execute(
+            select(HelperProfile).where(HelperProfile.user_id == helper_id)
+        )
+        profile = res.scalar_one_or_none()
+        if profile is None or not profile.paystack_recipient_code:
+            return HelperBankAccountResponse(is_verified=False)
+
+        return HelperBankAccountResponse(
+            is_verified=True,
+            bank_code=profile.bank_code,
+            bank_name=profile.bank_name,
+            account_number_last4=profile.account_number_last4,
+            account_name=profile.account_name,
+        )
+
+    # ─── Checkout Initiation ──────────────────────────────────────────────────
+
+    async def initiate_booking_payment(
+        self,
+        customer_id: uuid.UUID,
+        booking_id: uuid.UUID,
+    ) -> InitiatePaymentResponse:
+        """Initialize Paystack checkout for a booking in accepted, en_route, or in_progress."""
+        customer = await self._get_active_user(customer_id, required_role="customer")
+        booking_res = await self._db.execute(
+            select(Booking).where(Booking.id == booking_id).with_for_update()
+        )
+        booking = booking_res.scalar_one_or_none()
+        if booking is None:
+            raise BookingNotFoundError(context={"booking_id": str(booking_id)})
+        if booking.customer_id != customer_id:
+            raise ForbiddenError(
+                detail="Only the booking customer can initiate payment.",
+                context={"booking_id": str(booking_id), "user_id": str(customer_id)},
+            )
+        if booking.status not in _PAYABLE_BOOKING_STATUSES:
+            raise BookingStateError(
+                detail=(
+                    "Payment can only be initiated while booking is 'accepted', "
+                    f"'en_route', or 'in_progress' (current: '{booking.status}')."
+                ),
+                context={"booking_id": str(booking_id), "current": booking.status},
+            )
+
+        existing_paid_res = await self._db.execute(
+            select(Payment).where(Payment.booking_id == booking_id, Payment.status == "paid")
+        )
+        if existing_paid_res.scalar_one_or_none() is not None:
+            raise PaymentAlreadyCompletedError(context={"booking_id": str(booking_id)})
+
+        agreed_ngn = (
+            booking.agreed_price if booking.agreed_price is not None else booking.recommended_price
+        )
+        if agreed_ngn is None or agreed_ngn <= 0:
+            raise PaymentFailedError(
+                detail="Booking does not have a valid agreed price for payment.",
+                context={"booking_id": str(booking_id)},
+            )
+
+        agreed_kobo = round(agreed_ngn * 100)
+        amounts = calculate_customer_checkout_amounts(
+            agreed_kobo,
+            commission_rate=self._commission_rate,
+        )
+        reference = f"UH-{booking.id.hex[:8]}-{uuid.uuid4().hex[:10]}"
+        payer_email = customer.email or f"{customer.phone}@urgenthelp.local"
+
+        init_result = await self._gateway.initialize_transaction(
+            email=payer_email,
+            amount_kobo=amounts.total_charged_kobo,
+            reference=reference,
+            metadata={
+                "booking_id": str(booking.id),
+                "customer_id": str(customer.id),
+            },
+        )
+
+        payment = Payment(
+            booking_id=booking.id,
+            customer_id=customer.id,
+            reference=init_result.reference,
+            provider="paystack",
+            currency="NGN",
+            amount_kobo=amounts.agreed_amount_kobo,
+            customer_fee_kobo=amounts.customer_fee_kobo,
+            total_charged_kobo=amounts.total_charged_kobo,
+            platform_commission_kobo=amounts.platform_commission_kobo,
+            helper_payout_kobo=amounts.helper_payout_kobo,
+            status="pending",
+            authorization_url=init_result.authorization_url,
+        )
+        self._db.add(payment)
+        await self._db.commit()
+        await self._db.refresh(payment)
+
+        logger.info(
+            "booking_payment_initiated",
+            payment_id=str(payment.id),
+            booking_id=str(booking.id),
+            reference=payment.reference,
+            total_charged_kobo=payment.total_charged_kobo,
+        )
+        return InitiatePaymentResponse(
+            payment_id=payment.id,
+            booking_id=payment.booking_id,
+            reference=payment.reference,
+            provider=cast(PaymentProvider, payment.provider),
+            currency=payment.currency,
+            status=cast(PaymentStatus, payment.status),
+            authorization_url=payment.authorization_url or init_result.authorization_url,
+            amount_kobo=payment.amount_kobo,
+            customer_fee_kobo=payment.customer_fee_kobo,
+            total_charged_kobo=payment.total_charged_kobo,
+            amount_ngn=round(payment.amount_kobo / 100.0, 2),
+            customer_fee_ngn=round(payment.customer_fee_kobo / 100.0, 2),
+            total_charged_ngn=round(payment.total_charged_kobo / 100.0, 2),
+        )
+
+    # ─── Webhook Handling ─────────────────────────────────────────────────────
+
+    async def handle_paystack_webhook(
+        self,
+        raw_body: bytes,
+        signature: str,
+    ) -> WebhookAckResponse:
+        """Verify Paystack HMAC-SHA512 signature and process charge/transfer/refund events."""
+        if not verify_paystack_signature(raw_body, signature, self._paystack_secret_key):
+            logger.warning("paystack_webhook_invalid_signature")
+            raise InvalidWebhookSignatureError()
+
+        try:
+            parsed: object = json.loads(raw_body.decode("utf-8"))
+        except (UnicodeDecodeError, ValueError) as exc:
+            raise PaymentFailedError(detail="Malformed webhook payload.") from exc
+
+        if not is_paystack_webhook_event(parsed):
+            raise PaymentFailedError(detail="Unexpected Paystack webhook shape.")
+
+        event_name = parsed["event"]
+        data = parsed["data"]
+        handled = False
+
+        if event_name == "charge.success":
+            handled = await self._handle_charge_success(data)
+        elif event_name == "transfer.success":
+            handled = await self._handle_transfer_outcome(data, target_status="success")
+        elif event_name in {"transfer.failed", "transfer.reversed"}:
+            handled = await self._handle_transfer_outcome(
+                data,
+                target_status="failed",
+                fallback_reason=event_name,
+            )
+        elif event_name == "refund.processed":
+            handled = await self._handle_refund_processed(data)
+        else:
+            logger.info("paystack_webhook_ignored", event=event_name)
+
+        return WebhookAckResponse(received=True, event=event_name, handled=handled)
+
+    async def _handle_charge_success(self, data: dict[str, object]) -> bool:
+        ref = data.get("reference")
+        if not isinstance(ref, str) or not ref:
+            return False
+
+        res = await self._db.execute(
+            select(Payment).where(Payment.reference == ref).with_for_update()
+        )
+        payment = res.scalar_one_or_none()
+        if payment is None:
+            logger.warning("paystack_charge_payment_not_found", reference=ref)
+            return False
+        if payment.status == "paid":
+            return True
+
+        paid_amount = data.get("amount")
+        if isinstance(paid_amount, int) and paid_amount < payment.total_charged_kobo:
+            logger.error(
+                "paystack_charge_underpaid",
+                reference=ref,
+                expected_kobo=payment.total_charged_kobo,
+                received_kobo=paid_amount,
+            )
+            raise PaymentFailedError(detail="Paid amount is less than expected total.")
+
+        gateway_id = data.get("id")
+        payment.status = "paid"
+        payment.paid_at = datetime.now(UTC)
+        payment.gateway_reference = str(gateway_id) if gateway_id is not None else ref
+        await self._db.commit()
+
+        logger.info(
+            "paystack_charge_confirmed",
+            payment_id=str(payment.id),
+            booking_id=str(payment.booking_id),
+            reference=ref,
+        )
+        return True
+
+    async def _handle_transfer_outcome(
+        self,
+        data: dict[str, object],
+        *,
+        target_status: str,
+        fallback_reason: str | None = None,
+    ) -> bool:
+        ref = data.get("reference")
+        if not isinstance(ref, str) or not ref:
+            return False
+
+        res = await self._db.execute(
+            select(Payout).where(Payout.transfer_reference == ref).with_for_update()
+        )
+        payout = res.scalar_one_or_none()
+        if payout is None:
+            logger.warning("paystack_transfer_payout_not_found", reference=ref)
+            return False
+        if payout.status == target_status:
+            return True
+
+        payout.status = target_status
+        if target_status == "success":
+            payout.settled_at = datetime.now(UTC)
+            payout.failure_reason = None
+        else:
+            reason_val = data.get("reason")
+            payout.failure_reason = (
+                str(reason_val) if isinstance(reason_val, str) and reason_val else fallback_reason
+            )
+        await self._db.commit()
+
+        logger.info(
+            "paystack_transfer_updated",
+            payout_id=str(payout.id),
+            booking_id=str(payout.booking_id),
+            status=target_status,
+        )
+        return True
+
+    async def _handle_refund_processed(self, data: dict[str, object]) -> bool:
+        ref = data.get("transaction_reference") or data.get("reference")
+        if not isinstance(ref, str) or not ref:
+            return False
+
+        res = await self._db.execute(
+            select(Payment).where(Payment.reference == ref).with_for_update()
+        )
+        payment = res.scalar_one_or_none()
+        if payment is None:
+            return False
+        if payment.status == "refunded":
+            return True
+
+        payment.status = "refunded"
+        payment.refunded_at = datetime.now(UTC)
+        await self._db.commit()
+        logger.info("paystack_refund_confirmed", payment_id=str(payment.id), reference=ref)
+        return True
+
+    # ─── Payout & Refund Orchestration (called by BookingService) ─────────────
+
+    async def trigger_booking_payout(self, booking: Booking) -> PayoutResponse:
+        """Trigger the 90% Paystack transfer to the helper's verified bank on completion."""
+        existing_res = await self._db.execute(select(Payout).where(Payout.booking_id == booking.id))
+        existing = existing_res.scalar_one_or_none()
+        if existing is not None:
+            return self._to_payout_response(existing)
+
+        payment_res = await self._db.execute(
+            select(Payment).where(Payment.booking_id == booking.id, Payment.status == "paid")
+        )
+        payment = payment_res.scalar_one_or_none()
+        if payment is None:
+            raise PaymentRequiredError(context={"booking_id": str(booking.id)})
+
+        if booking.helper_id is None:
+            raise HelperPayoutAccountRequiredError(context={"booking_id": str(booking.id)})
+
+        profile_res = await self._db.execute(
+            select(HelperProfile).where(HelperProfile.user_id == booking.helper_id)
+        )
+        profile = profile_res.scalar_one_or_none()
+        if profile is None or not profile.paystack_recipient_code:
+            raise HelperPayoutAccountRequiredError(context={"helper_id": str(booking.helper_id)})
+
+        transfer_ref = f"UHP-{booking.id.hex[:8]}-{uuid.uuid4().hex[:10]}"
+        payout = Payout(
+            payment_id=payment.id,
+            booking_id=booking.id,
+            helper_id=booking.helper_id,
+            recipient_code=profile.paystack_recipient_code,
+            amount_kobo=payment.helper_payout_kobo,
+            transfer_reference=transfer_ref,
+            status="pending",
+        )
+        self._db.add(payout)
+        await self._db.commit()
+        await self._db.refresh(payout)
+
+        try:
+            transfer_res = await self._gateway.initiate_transfer(
+                amount_kobo=payout.amount_kobo,
+                recipient_code=payout.recipient_code,
+                reference=payout.transfer_reference,
+                reason=f"UrgentHelp payout for booking {booking.id}",
+            )
+            payout.status = "processing"
+            payout.transfer_code = transfer_res.transfer_code
+            await self._db.commit()
+            await self._db.refresh(payout)
+            logger.info(
+                "booking_payout_initiated",
+                payout_id=str(payout.id),
+                booking_id=str(booking.id),
+                helper_id=str(booking.helper_id),
+                amount_kobo=payout.amount_kobo,
+            )
+        except Exception as exc:
+            payout.status = "failed"
+            payout.failure_reason = str(exc)
+            await self._db.commit()
+            await self._db.refresh(payout)
+            logger.error(
+                "booking_payout_transfer_failed",
+                payout_id=str(payout.id),
+                booking_id=str(booking.id),
+                error=str(exc),
+            )
+
+        return self._to_payout_response(payout)
+
+    async def refund_booking_payment_if_paid(
+        self,
+        booking_id: uuid.UUID,
+    ) -> PaymentDetailResponse | None:
+        """Auto-refund a paid booking upon cancellation before completion."""
+        res = await self._db.execute(
+            select(Payment)
+            .where(Payment.booking_id == booking_id, Payment.status == "paid")
+            .with_for_update()
+        )
+        payment = res.scalar_one_or_none()
+        if payment is None:
+            return None
+
+        await self._gateway.refund_transaction(
+            transaction_reference=payment.reference,
+            amount_kobo=payment.amount_kobo,
+        )
+        payment.status = "refunded"
+        payment.refunded_at = datetime.now(UTC)
+        await self._db.commit()
+        await self._db.refresh(payment)
+
+        logger.info(
+            "booking_payment_refunded",
+            payment_id=str(payment.id),
+            booking_id=str(booking_id),
+            amount_kobo=payment.amount_kobo,
+        )
+        return self._to_payment_detail(payment)
+
+    # ─── Read / History ───────────────────────────────────────────────────────
+
+    async def get_booking_payment_summary(
+        self,
+        booking_id: uuid.UUID,
+        actor_id: uuid.UUID,
+    ) -> BookingPaymentSummaryResponse:
+        """Return payment and payout state for a booking (customer, helper, or admin)."""
+        actor = await self._get_active_user(actor_id)
+        booking_res = await self._db.execute(select(Booking).where(Booking.id == booking_id))
+        booking = booking_res.scalar_one_or_none()
+        if booking is None:
+            raise BookingNotFoundError(context={"booking_id": str(booking_id)})
+
+        if actor.role != "admin" and actor_id not in {booking.customer_id, booking.helper_id}:
+            raise ForbiddenError(
+                detail="You do not have access to this booking's payment details.",
+                context={"booking_id": str(booking_id), "user_id": str(actor_id)},
+            )
+
+        payment_res = await self._db.execute(
+            select(Payment)
+            .where(Payment.booking_id == booking_id)
+            .order_by(Payment.created_at.desc(), Payment.id.desc())
+            .limit(1)
+        )
+        payment = payment_res.scalar_one_or_none()
+        if payment is None:
+            raise PaymentNotFoundError(context={"booking_id": str(booking_id)})
+
+        payout_res = await self._db.execute(select(Payout).where(Payout.booking_id == booking_id))
+        payout = payout_res.scalar_one_or_none()
+
+        return BookingPaymentSummaryResponse(
+            payment=self._to_payment_detail(payment),
+            payout=self._to_payout_response(payout) if payout is not None else None,
+        )
+
+    async def list_helper_payouts(
+        self,
+        helper_id: uuid.UUID,
+        *,
+        page: int = 1,
+        page_size: int = 20,
+    ) -> PaginatedPayoutsResponse:
+        """List a helper's payout history ordered newest first."""
+        await self._get_active_user(helper_id, required_role="helper")
+
+        total_res = await self._db.execute(
+            select(func.count(Payout.id)).where(Payout.helper_id == helper_id)
+        )
+        total = int(total_res.scalar_one())
+
+        offset = (page - 1) * page_size
+        rows_res = await self._db.execute(
+            select(Payout)
+            .where(Payout.helper_id == helper_id)
+            .order_by(Payout.created_at.desc(), Payout.id.desc())
+            .offset(offset)
+            .limit(page_size)
+        )
+        payouts = list(rows_res.scalars().all())
+        return PaginatedPayoutsResponse(
+            items=[self._to_payout_response(p) for p in payouts],
+            total=total,
+            page=page,
+            page_size=page_size,
+        )

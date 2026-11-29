@@ -285,6 +285,48 @@ class InsufficientWalletBalanceError(UrgentHelpError):
     status_code: int = status.HTTP_402_PAYMENT_REQUIRED
 
 
+@dataclass
+class PaymentNotFoundError(UrgentHelpError):
+    code: str = "PAYMENT_NOT_FOUND"
+    detail: str = "Payment record not found."
+    status_code: int = status.HTTP_404_NOT_FOUND
+
+
+@dataclass
+class PaymentRequiredError(UrgentHelpError):
+    code: str = "PAYMENT_REQUIRED"
+    detail: str = "Booking payment must be completed before marking the job complete."
+    status_code: int = status.HTTP_402_PAYMENT_REQUIRED
+
+
+@dataclass
+class PaymentAlreadyCompletedError(UrgentHelpError):
+    code: str = "PAYMENT_ALREADY_COMPLETED"
+    detail: str = "This booking has already been paid for."
+    status_code: int = status.HTTP_409_CONFLICT
+
+
+@dataclass
+class InvalidWebhookSignatureError(UrgentHelpError):
+    code: str = "PAYMENT_INVALID_WEBHOOK_SIGNATURE"
+    detail: str = "Invalid payment webhook signature."
+    status_code: int = status.HTTP_401_UNAUTHORIZED
+
+
+@dataclass
+class HelperPayoutAccountRequiredError(UrgentHelpError):
+    code: str = "HELPER_PAYOUT_ACCOUNT_REQUIRED"
+    detail: str = "Please add and verify your Nigerian bank account before accepting bookings."
+    status_code: int = status.HTTP_422_UNPROCESSABLE_CONTENT
+
+
+@dataclass
+class BankAccountVerificationError(UrgentHelpError):
+    code: str = "BANK_ACCOUNT_VERIFICATION_FAILED"
+    detail: str = "Unable to verify the provided bank account details."
+    status_code: int = status.HTTP_400_BAD_REQUEST
+
+
 # ─── Categories ───────────────────────────────────────────────────────────────
 
 

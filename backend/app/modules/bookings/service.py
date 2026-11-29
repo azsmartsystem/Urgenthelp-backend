@@ -14,8 +14,10 @@ from app.core.exceptions import (
     ForbiddenError,
     HelperBusyError,
     HelperNotFoundError,
+    HelperPayoutAccountRequiredError,
     InactiveUserError,
     NoAvailableHelpersError,
+    PaymentRequiredError,
     UserNotFoundError,
 )
 from app.core.geo import bounding_box, haversine_km
@@ -41,6 +43,8 @@ from app.modules.bookings.schemas import (
 from app.modules.categories.model import ServiceCategory
 from app.modules.helpers.model import HelperCategory, HelperProfile
 from app.modules.notifications.push import PushProvider
+from app.modules.payments.model import Payment
+from app.modules.payments.service import PaymentService
 from app.modules.users.model import User
 from sqlalchemy import ColumnElement, func, or_, select
 from sqlalchemy.exc import IntegrityError
@@ -102,10 +106,12 @@ class BookingService:
         db: AsyncSession,
         push_provider: PushProvider,
         conflict_buffer_minutes: int = DEFAULT_CONFLICT_BUFFER_MINUTES,
+        payment_service: PaymentService | None = None,
     ) -> None:
         self._db = db
         self._push = push_provider
         self._conflict_buffer_minutes = conflict_buffer_minutes
+        self._payment_service = payment_service
 
     # ─── Helpers ──────────────────────────────────────────────────────────────
 
@@ -711,10 +717,13 @@ class BookingService:
                 context={"booking_id": str(booking_id), "helper_id": str(helper_id)}
             )
 
-        # Serialize concurrent accepts for the same helper before checking slot overlap.
-        await self._db.execute(
+        # Serialize concurrent accepts for the same helper and enforce verified bank account.
+        profile_res = await self._db.execute(
             select(HelperProfile).where(HelperProfile.user_id == helper_id).with_for_update()
         )
+        profile = profile_res.scalar_one_or_none()
+        if profile is None or not profile.paystack_recipient_code:
+            raise HelperPayoutAccountRequiredError(context={"helper_id": str(helper_id)})
         busy_ids = await self._get_busy_helper_ids([helper_id], target_booking=booking)
         if helper_id in busy_ids:
             raise HelperBusyError(context={"helper_id": str(helper_id)})
@@ -859,6 +868,13 @@ class BookingService:
                 context={"booking_id": str(booking_id), "helper_id": str(helper_id)},
             )
         self._assert_transition(booking, "completed")
+
+        paid_res = await self._db.execute(
+            select(Payment).where(Payment.booking_id == booking.id, Payment.status == "paid")
+        )
+        if paid_res.scalar_one_or_none() is None:
+            raise PaymentRequiredError(context={"booking_id": str(booking_id)})
+
         booking.status = "completed"
 
         profile_result = await self._db.execute(
@@ -869,6 +885,8 @@ class BookingService:
             profile.completed_jobs_count += 1
 
         await self._db.commit()
+        if self._payment_service is not None:
+            await self._payment_service.trigger_booking_payout(booking)
         await self._db.refresh(booking)
 
         logger.info("booking_completed", booking_id=str(booking.id), helper_id=str(helper_id))
@@ -902,6 +920,8 @@ class BookingService:
                 offer.responded_at = now
 
         await self._db.commit()
+        if self._payment_service is not None:
+            await self._payment_service.refund_booking_payment_if_paid(booking.id)
         await self._db.refresh(booking)
 
         logger.info(

@@ -14,8 +14,10 @@ from app.core.exceptions import (
     ForbiddenError,
     HelperBusyError,
     HelperNotFoundError,
+    HelperPayoutAccountRequiredError,
     InactiveUserError,
     NoAvailableHelpersError,
+    PaymentRequiredError,
 )
 from app.core.security import TokenPayload, get_current_user
 from app.main import app
@@ -35,6 +37,7 @@ from app.modules.categories.model import ServiceCategory
 from app.modules.helpers.model import HelperProfile
 from app.modules.helpers.router import _get_booking_service as _get_helper_booking_service
 from app.modules.notifications.push import MockPushProvider
+from app.modules.payments.model import Payment
 from app.modules.users.model import User
 from fastapi.testclient import TestClient
 from pydantic import ValidationError
@@ -91,6 +94,7 @@ def _make_profile(
     categories: list[ServiceCategory] | None = None,
     avg_rating: float = 4.7,
     completed_jobs_count: int = 5,
+    paystack_recipient_code: str | None = "RCP_mock_058_1234",
 ) -> HelperProfile:
     profile = HelperProfile(
         id=uuid.uuid4(),
@@ -102,6 +106,7 @@ def _make_profile(
         certifications=["NABTEB"],
         avg_rating=avg_rating,
         completed_jobs_count=completed_jobs_count,
+        paystack_recipient_code=paystack_recipient_code,
     )
     profile.categories = categories or []
     return profile
@@ -522,13 +527,14 @@ async def test_accept_booking_assigns_helper_and_supersedes_other_offers() -> No
     o1 = _make_offer(booking, h1.id, rank=1)
     o2 = _make_offer(booking, h2.id, rank=2)
     booking.offers = [o1, o2]
+    h1_profile = _make_profile(h1)
 
     db = AsyncMock()
     db.execute = AsyncMock(
         side_effect=[
             _scalar_result(h1),
             _scalar_result(booking),
-            MagicMock(),  # HelperProfile FOR UPDATE lock
+            _scalar_result(h1_profile),  # HelperProfile FOR UPDATE lock + recipient check
             _scalars_all_result([]),
         ]
     )
@@ -574,7 +580,7 @@ async def test_accept_booking_rejects_already_accepted_and_unoffered_and_busy_ra
         side_effect=[
             _scalar_result(h1),
             _scalar_result(matched_booking),
-            MagicMock(),  # HelperProfile FOR UPDATE lock
+            _scalar_result(_make_profile(h1)),  # HelperProfile FOR UPDATE lock
             _scalars_all_result([]),
         ]
     )
@@ -586,6 +592,22 @@ async def test_accept_booking_rejects_already_accepted_and_unoffered_and_busy_ra
             matched_booking.id, h1.id
         )
     db3.rollback.assert_awaited_once()
+
+    # Missing verified bank account -> HelperPayoutAccountRequiredError (422)
+    unverified_booking = _make_booking(customer, cat, status="matched")
+    unverified_booking.offers = [_make_offer(unverified_booking, h1.id)]
+    db4 = AsyncMock()
+    db4.execute = AsyncMock(
+        side_effect=[
+            _scalar_result(h1),
+            _scalar_result(unverified_booking),
+            _scalar_result(_make_profile(h1, paystack_recipient_code=None)),
+        ]
+    )
+    with pytest.raises(HelperPayoutAccountRequiredError):
+        await BookingService(db=db4, push_provider=MockPushProvider()).accept_booking(
+            unverified_booking.id, h1.id
+        )
 
 
 @pytest.mark.asyncio
@@ -641,11 +663,37 @@ async def test_en_route_start_and_complete_lifecycle_increments_completed_jobs()
     )
     assert res.status == "in_progress"
 
-    # in_progress -> completed
+    # Unpaid booking cannot be completed -> PaymentRequiredError (402)
     service_db.execute = AsyncMock(
         side_effect=[
             _scalar_result(helper),
             _scalar_result(booking),
+            _scalar_result(None),
+        ]
+    )
+    with pytest.raises(PaymentRequiredError):
+        await BookingService(db=service_db, push_provider=MockPushProvider()).complete_booking(
+            booking.id, helper.id
+        )
+
+    # in_progress -> completed (paid)
+    paid_payment = Payment(
+        id=uuid.uuid4(),
+        booking_id=booking.id,
+        customer_id=customer.id,
+        reference="UH-test-ref",
+        amount_kobo=800_000,
+        customer_fee_kobo=22_335,
+        total_charged_kobo=822_335,
+        platform_commission_kobo=80_000,
+        helper_payout_kobo=720_000,
+        status="paid",
+    )
+    service_db.execute = AsyncMock(
+        side_effect=[
+            _scalar_result(helper),
+            _scalar_result(booking),
+            _scalar_result(paid_payment),
             _scalar_result(profile),
         ]
     )
@@ -1101,6 +1149,18 @@ async def test_suspended_helper_can_drain_assigned_booking_but_cannot_accept_off
     )
 
     # 1. Suspended helper can transition accepted -> en_route -> in_progress -> completed
+    paid_payment = Payment(
+        id=uuid.uuid4(),
+        booking_id=assigned.id,
+        customer_id=customer.id,
+        reference="UH-drain-ref",
+        amount_kobo=800_000,
+        customer_fee_kobo=22_335,
+        total_charged_kobo=822_335,
+        platform_commission_kobo=80_000,
+        helper_payout_kobo=720_000,
+        status="paid",
+    )
     db_drain = AsyncMock()
     db_drain.execute = AsyncMock(
         side_effect=[
@@ -1110,6 +1170,7 @@ async def test_suspended_helper_can_drain_assigned_booking_but_cannot_accept_off
             _scalar_result(assigned),
             _scalar_result(suspended_helper),
             _scalar_result(assigned),
+            _scalar_result(paid_payment),
             _scalar_result(profile),
         ]
     )

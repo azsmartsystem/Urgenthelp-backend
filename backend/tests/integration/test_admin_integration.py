@@ -1,10 +1,14 @@
 """Real PostgreSQL + Redis integration tests for Week 4 Admin Dashboard APIs."""
 
+import hashlib
+import hmac
+import json
 import uuid
 from datetime import UTC, datetime, timedelta
 
 import pytest
 import redis.asyncio as aioredis
+from app.core.config import get_settings
 from app.core.security import create_access_token, hash_password
 from app.core.storage import InMemoryStorageBackend
 from app.modules.bookings.model import Booking
@@ -140,6 +144,17 @@ async def test_admin_rbac_and_user_suspension_drain_lifecycle(
             "is_available": True,
         },
     )
+    assert (
+        await client.put(
+            "/api/v1/helpers/me/bank-account",
+            headers=helper_headers,
+            json={
+                "bank_code": "058",
+                "bank_name": "Guaranty Trust Bank",
+                "account_number": "0123456789",
+            },
+        )
+    ).status_code == 200
 
     # Booking 1: helper accepts -> stays accepted (in-flight drain test)
     b1_res = await client.post(
@@ -218,6 +233,38 @@ async def test_admin_rbac_and_user_suspension_drain_lifecycle(
     assert (
         await client.post(f"/api/v1/bookings/{b1_id}/start", headers=helper_headers)
     ).status_code == 200
+
+    # Customer pays for b1 via Paystack checkout + webhook while in_progress
+    init_pay = await client.post(
+        "/api/v1/payments/initiate",
+        headers=customer_headers,
+        json={"booking_id": b1_id},
+    )
+    assert init_pay.status_code == 200
+    pay_data = init_pay.json()
+    hook_body = json.dumps(
+        {
+            "event": "charge.success",
+            "data": {
+                "id": 1001,
+                "reference": pay_data["reference"],
+                "amount": pay_data["total_charged_kobo"],
+            },
+        }
+    ).encode("utf-8")
+    hook_sig = hmac.new(
+        get_settings().PAYSTACK_SECRET_KEY.encode("utf-8"),
+        hook_body,
+        hashlib.sha512,
+    ).hexdigest()
+    assert (
+        await client.post(
+            "/api/v1/payments/webhook",
+            content=hook_body,
+            headers={"x-paystack-signature": hook_sig, "Content-Type": "application/json"},
+        )
+    ).status_code == 200
+
     complete_res = await client.post(f"/api/v1/bookings/{b1_id}/complete", headers=helper_headers)
     assert complete_res.status_code == 200
     assert complete_res.json()["status"] == "completed"

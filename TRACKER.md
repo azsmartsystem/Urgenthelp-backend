@@ -18,7 +18,7 @@
 
 ### M2: Core Booking Flow + Payments
 
-**Status:** ⏳ NOT STARTED
+**Status:** 🔄 IN PROGRESS
 **Deadline:** December 1, 2026 (4 weeks)
 **Deliverable:** Customer can create booking, match with helper, chat, and pay end-to-end.
 
@@ -281,53 +281,52 @@
 
 ## MONTH 2: CORE FEATURES (Nov 3 – Dec 1)
 
-> **Goal:** End-to-end booking flow working. Customer books → matches helper → chats → pays. Wallet functional.
+> **Goal:** End-to-end booking flow working. Customer books → matches helper → chats → pays directly via Paystack escrow → 90/10 split settlement.
 
 ---
 
-### Week 5: Nov 3–9 — Payments + Wallet
+### Week 5: Nov 3–9 — Direct Per-Booking Escrow Payments & Payouts
 
-**Focus:** Paystack integration, wallet balance, booking payment
+**Focus:** Paystack per-booking checkout (customer-borne fee), helper NUBAN verification, 90/10 transfer settlement (aligned with `PAYMENT_OPERATIONS_REPORT.md` — no stored-value customer wallet)
 
 #### 🎯 Tasks 004
 
-- [ ] **Migration: `wallets` + `transactions` tables**
-  - [ ] Wallet: user_id, balance, currency
-  - [ ] Transaction: wallet_id, type, amount, reference, status
+- [x] **Migration: `payments`, `payouts`, and `helper_profiles` bank fields** *(Done — Nov 29)*
+  - [x] `payments`: integer kobo ledger (`amount_kobo`, `customer_fee_kobo`, `total_charged_kobo`, `platform_commission_kobo`, `helper_payout_kobo`), partial unique paid index `uq_payments_paid_booking`
+  - [x] `payouts`: 90% transfer tracking (`recipient_code`, `transfer_reference`, `transfer_code`, `status`, `settled_at`)
+  - [x] `helper_profiles`: `bank_code`, `bank_name`, `account_number_last4`, `account_name`, `paystack_recipient_code`
+  - [x] Alembic migration (`20261129_e5a7b2c4f618`)
   - **Est. Time:** 2h | **Blocker?** ❌ None
 
-- [ ] **Paystack — Initiate Payment** `POST /api/v1/payments/initiate`
-  - [ ] `PaymentService.initiate()` — call Paystack Initialize Transaction API
-  - [ ] Return `authorization_url` to client (redirect or WebView)
-  - [ ] Write `TypeGuard` for Paystack response shape
-  - **Est. Time:** 4h | **Blocker?** ⚠️ Paystack test key needed
-
-- [ ] **Paystack — Webhook Handler** `POST /api/v1/payments/webhook`
-  - [ ] Verify `x-paystack-signature` HMAC — reject if invalid
-  - [ ] Handle `charge.success` → credit user wallet
-  - [ ] Handle `transfer.success` → confirm withdrawal
-  - [ ] Write tests for signature verification
+- [x] **Helper Bank Verification & Banks List** `GET /api/v1/payments/banks` + `GET/PUT /api/v1/helpers/me/bank-account` *(Done — Nov 29)*
+  - [x] `PaymentGateway` Protocol (`PaystackGateway` + `MockPaymentGateway`)
+  - [x] Resolve Nigerian NUBAN via Paystack and create Transfer Recipient
+  - [x] Require verified bank account (`paystack_recipient_code`) before helper can accept bookings (`HelperPayoutAccountRequiredError`)
   - **Est. Time:** 4h | **Blocker?** ❌ None
 
-- [ ] **Wallet Module**
-  - [ ] `GET /api/v1/wallet` — balance + recent transactions
-  - [ ] `POST /api/v1/wallet/withdraw` — request withdrawal (queued)
-  - [ ] `WalletService.deduct()` / `credit()` — atomic balance ops
-  - [ ] Handle `InsufficientWalletBalanceError`
-  - [ ] Write tests
-  - **Est. Time:** 5h | **Blocker?** ❌ None
+- [x] **Paystack — Initiate Payment** `POST /api/v1/payments/initiate` *(Done — Nov 29)*
+  - [x] Allow payment while booking is `accepted`, `en_route`, or `in_progress`
+  - [x] Gross-up Paystack checkout fee (1.5% + ₦100, waived < ₦2,500, capped at ₦2,000) in integer kobo so customer bears checkout fee
+  - [x] Return `authorization_url` and kobo/NGN breakdown; `TypeGuard` payload narrowing
+  - **Est. Time:** 4h | **Blocker?** ⚠️ Paystack live/test secret key for real checkout
+- [x] **Paystack — Webhook Handler** `POST /api/v1/payments/webhook` *(Done — Nov 29)*
+  - [x] Verify `x-paystack-signature` HMAC-SHA512 (`hmac.compare_digest`) — reject 401 if invalid
+  - [x] Idempotently handle `charge.success` (mark payment `paid`), `transfer.success`/`transfer.failed`/`transfer.reversed` (settle/fail payout), and `refund.processed`
+  - [x] Write unit + integration tests for signature verification and webhook idempotency
+  - **Est. Time:** 4h | **Blocker?** ❌ None
 
-- [ ] **Booking Payment Flow**
-  - [ ] Deduct wallet on booking completion (`completed` transition)
-  - [ ] Calculate and retain platform commission (10%)
-  - [ ] Credit helper wallet after commission
-  - **Est. Time:** 3h | **Blocker?** ❌ None
+- [x] **Booking Completion Gate, 90/10 Payout & Auto-Refund** *(Done — Nov 29)*
+  - [x] Gate `POST /api/v1/bookings/{id}/complete` on `paid` payment (`402 PaymentRequiredError`)
+  - [x] Retain 10% commission (UrgentHelp absorbs bank transfer fee) and initiate 90% Paystack transfer on completion
+  - [x] Auto-refund paid booking on cancellation (`accepted → cancelled`)
+  - [x] `GET /api/v1/payments/bookings/{booking_id}` + `GET /api/v1/payments/payouts`
+  - **Est. Time:** 4h | **Blocker?** ❌ None
 
 **Week 5 Goals:**
 
-- [ ] Can top up wallet via Paystack
-- [ ] Booking payment deducted from wallet on completion
-- [ ] Commission split working correctly
+- [x] Helper verifies Nigerian bank account before accepting bookings
+- [x] Customer pays via Paystack (bearing checkout fee) before completion
+- [x] 90/10 split settlement & auto-refund working end-to-end without stored-value wallet
 
 ---
 
@@ -468,11 +467,18 @@
   - [ ] Admin can resolve: `disputed → completed` or `disputed → cancelled`
   - **Est. Time:** 3h | **Blocker?** ❌ None
 
+- [ ] **Booking Lifecycle Safeguards (No-Show & Stale Jobs)**
+  - [ ] Customer-side completion fallback & confirmation/dispute window (e.g. 24h auto-settle before payout release)
+  - [ ] Penalty-free customer cancel & immediate re-match when helper stays `accepted` past `scheduled_at + 30 min` without marking `en_route`
+  - [ ] Celery beat periodic nudge for stale `accepted` (`scheduled_at + 20 min`) and `in_progress` (`duration_hours + 2h`) bookings (push/SMS reminder + ops flag)
+  - **Est. Time:** 4h | **Blocker?** ❌ None
+
 **Week 9 Goals:**
 
 - [ ] Helper can update their GPS location at status changes
 - [ ] Helper earnings dashboard working
 - [ ] Dispute flow implemented
+- [ ] Booking no-show and stale-job safeguards active
 
 ---
 
@@ -582,6 +588,9 @@
   - [ ] `.env.example` fully documented ✅
   - [ ] Recorded walkthrough video of codebase architecture
   - [ ] Post-contract roadmap: what to build in Month 4–6
+    - [ ] Phase 2 pricing: real matched Haversine `distance_km` travel recalc + admin-configurable `RATE_PER_KM`
+    - [ ] Phase 2 pricing: local supply/demand surge multiplier by zone
+    - [ ] Phase 2 pricing: Redis-cached FX rate conversion (1–4h TTL) if multi-currency / USDC checkout is added
   - [ ] Transfer repo ownership or add client as collaborator
   - **Est. Time:** 5h | **Blocker?** ❌ None
 
@@ -602,7 +611,7 @@
 | W2 | 18h | — | ✅ Users, helpers, categories, ID upload | Done Nov 19 |
 | W3 | 18h | — | ✅ Bookings lifecycle, dual matching, busy flag | Done Nov 22 |
 | W4 | 17h | — | ✅ Admin APIs (users, KYC, categories, bookings/stats, CLI) | Done Nov 29 |
-| W5 | 18h | — | ⏳ | |
+| W5 | 18h | — | ✅ Direct Paystack escrow, bank gate, 90/10 payout, refunds | Done Nov 29 |
 | W6 | 12h | — | ⏳ | |
 | W7 | 10h | — | ⏳ | |
 | W8 | 16h | — | ⏳ | |

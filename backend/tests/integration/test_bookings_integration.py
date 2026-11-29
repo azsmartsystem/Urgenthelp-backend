@@ -1,10 +1,14 @@
 """Real PostgreSQL + Redis integration tests for Week 3 Booking Lifecycle & Matching."""
 
+import hashlib
+import hmac
+import json
 import uuid
 from datetime import UTC, datetime, timedelta
 
 import pytest
 import redis.asyncio as aioredis
+from app.core.config import get_settings
 from app.core.storage import InMemoryStorageBackend
 from app.modules.bookings.model import Booking
 from httpx import AsyncClient
@@ -92,7 +96,53 @@ async def _setup_available_helper(
         },
     )
     assert hp_res.status_code == 200
+    bank_res = await client.put(
+        "/api/v1/helpers/me/bank-account",
+        headers=headers,
+        json={
+            "bank_code": "058",
+            "bank_name": "Guaranty Trust Bank",
+            "account_number": "0123456789",
+        },
+    )
+    assert bank_res.status_code == 200
     return helper_id, headers
+
+
+async def _pay_booking_via_webhook(
+    client: AsyncClient,
+    customer_headers: dict[str, str],
+    booking_id: str,
+) -> None:
+    init_res = await client.post(
+        "/api/v1/payments/initiate",
+        headers=customer_headers,
+        json={"booking_id": booking_id},
+    )
+    assert init_res.status_code == 200
+    init_data = init_res.json()
+    raw_body = json.dumps(
+        {
+            "event": "charge.success",
+            "data": {
+                "id": 987654,
+                "reference": init_data["reference"],
+                "amount": init_data["total_charged_kobo"],
+            },
+        }
+    ).encode("utf-8")
+    sig = hmac.new(
+        get_settings().PAYSTACK_SECRET_KEY.encode("utf-8"),
+        raw_body,
+        hashlib.sha512,
+    ).hexdigest()
+    webhook_res = await client.post(
+        "/api/v1/payments/webhook",
+        content=raw_body,
+        headers={"x-paystack-signature": sig, "Content-Type": "application/json"},
+    )
+    assert webhook_res.status_code == 200
+    assert webhook_res.json()["handled"] is True
 
 
 async def _get_category_by_slug(client: AsyncClient, slug: str) -> dict[str, object]:
@@ -206,6 +256,8 @@ async def test_auto_match_full_lifecycle_and_helper_queue(
     start_res = await client.post(f"/api/v1/bookings/{booking_id}/start", headers=h1_headers)
     assert start_res.status_code == 200
     assert start_res.json()["status"] == "in_progress"
+
+    await _pay_booking_via_webhook(client, customer_headers, booking_id)
 
     complete_res = await client.post(f"/api/v1/bookings/{booking_id}/complete", headers=h1_headers)
     assert complete_res.status_code == 200
@@ -448,6 +500,7 @@ async def test_partial_unique_index_blocks_double_booking_and_unblocks_after_com
     assert (
         await client.post(f"/api/v1/bookings/{b_a['id']}/start", headers=helper_headers)
     ).status_code == 200
+    await _pay_booking_via_webhook(client, cust_headers, str(b_a["id"]))
     assert (
         await client.post(f"/api/v1/bookings/{b_a['id']}/complete", headers=helper_headers)
     ).status_code == 200

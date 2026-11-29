@@ -14,6 +14,7 @@ from sqlalchemy import (
     Float,
     ForeignKey,
     Integer,
+    String,
     Text,
     func,
     text,
@@ -86,6 +87,11 @@ class HelperProfile(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     completed_jobs_count: Mapped[int] = mapped_column(
         Integer, default=0, server_default=text("0"), nullable=False
     )
+    bank_code: Mapped[str | None] = mapped_column(String(20), nullable=True)
+    bank_name: Mapped[str | None] = mapped_column(String(100), nullable=True)
+    account_number_last4: Mapped[str | None] = mapped_column(String(4), nullable=True)
+    account_name: Mapped[str | None] = mapped_column(String(150), nullable=True)
+    paystack_recipient_code: Mapped[str | None] = mapped_column(String(100), nullable=True)
 
     user: Mapped["User"] = relationship("User", foreign_keys=[user_id])
     categories: Mapped[list["ServiceCategory"]] = relationship(

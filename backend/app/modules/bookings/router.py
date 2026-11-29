@@ -23,6 +23,8 @@ from app.modules.bookings.schemas import (
 )
 from app.modules.bookings.service import BookingService, ensure_utc
 from app.modules.notifications.push import get_push_provider
+from app.modules.payments.router import _get_service as _get_payment_service
+from app.modules.payments.service import PaymentService
 from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -32,11 +34,13 @@ router = APIRouter()
 def _get_service(
     db: Annotated[AsyncSession, Depends(get_db)],
     settings: Annotated[Settings, Depends(get_settings)],
+    payment_service: Annotated[PaymentService, Depends(_get_payment_service)],
 ) -> BookingService:
     return BookingService(
         db=db,
         push_provider=get_push_provider(),
         conflict_buffer_minutes=settings.BOOKING_CONFLICT_BUFFER_MINUTES,
+        payment_service=payment_service,
     )
 
 
