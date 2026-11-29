@@ -187,6 +187,20 @@ class UserNotFoundError(UrgentHelpError):
 
 
 @dataclass
+class VerificationNotFoundError(UrgentHelpError):
+    code: str = "VERIFICATION_NOT_FOUND"
+    detail: str = "Identity verification record not found."
+    status_code: int = status.HTTP_404_NOT_FOUND
+
+
+@dataclass
+class VerificationAlreadyReviewedError(UrgentHelpError):
+    code: str = "VERIFICATION_ALREADY_REVIEWED"
+    detail: str = "This identity verification has already been reviewed."
+    status_code: int = status.HTTP_409_CONFLICT
+
+
+@dataclass
 class HelperNotFoundError(UrgentHelpError):
     code: str = "HELPER_NOT_FOUND"
     detail: str = "Helper not found."
@@ -279,6 +293,13 @@ class CategoryNotFoundError(UrgentHelpError):
     code: str = "CATEGORY_NOT_FOUND"
     detail: str = "Service category not found."
     status_code: int = status.HTTP_404_NOT_FOUND
+
+
+@dataclass
+class CategoryAlreadyExistsError(UrgentHelpError):
+    code: str = "CATEGORY_ALREADY_EXISTS"
+    detail: str = "A service category with this name or slug already exists."
+    status_code: int = status.HTTP_409_CONFLICT
 
 
 # ─── External Services ────────────────────────────────────────────────────────

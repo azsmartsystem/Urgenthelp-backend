@@ -44,11 +44,19 @@ class _FakeChunkedFile:
 class _FakeS3Client:
     """In-memory mock matching S3ClientProtocol."""
 
-    def __init__(self, *, fail_put: bool = False, fail_delete: bool = False) -> None:
+    def __init__(
+        self,
+        *,
+        fail_put: bool = False,
+        fail_delete: bool = False,
+        fail_presign: bool = False,
+    ) -> None:
         self.objects: dict[tuple[str, str], tuple[bytes, str]] = {}
         self.fail_put = fail_put
         self.fail_delete = fail_delete
+        self.fail_presign = fail_presign
         self.deleted_keys: list[tuple[str, str]] = []
+        self.presigned_calls: list[tuple[str, dict[str, str], int]] = []
 
     def put_object(self, **kwargs: str | bytes) -> object:
         if self.fail_put:
@@ -69,6 +77,19 @@ class _FakeS3Client:
         self.deleted_keys.append((bucket, key))
         self.objects.pop((bucket, key), None)
         return {}
+
+    def generate_presigned_url(self, client_method: str, **kwargs: object) -> str:
+        if self.fail_presign:
+            raise RuntimeError("S3 presign failed")
+        params_raw = kwargs.get("Params")
+        assert isinstance(params_raw, dict)
+        params = {str(k): str(v) for k, v in params_raw.items()}
+        expires_raw = kwargs.get("ExpiresIn")
+        assert isinstance(expires_raw, int)
+        self.presigned_calls.append((client_method, params, expires_raw))
+        bucket = params["Bucket"]
+        key = params["Key"]
+        return f"https://{bucket}.s3.amazonaws.com/{key}?X-Amz-Expires={expires_raw}"
 
 
 # ─── Settings Validation Tests ────────────────────────────────────────────────
@@ -409,3 +430,53 @@ def test_s3_storage_backend_wraps_boto3_init_failure() -> None:
         with pytest.raises(StorageError) as exc_info:
             S3StorageBackend(bucket="b", region="us-east-1")
     assert exc_info.value.status_code == 502
+
+
+@pytest.mark.asyncio
+async def test_storage_backends_get_presigned_url(tmp_path: Path) -> None:
+    fake_client = _FakeS3Client()
+    s3_backend = S3StorageBackend(
+        bucket="urgenthelp-bucket", region="eu-west-1", client=fake_client
+    )
+
+    url = await s3_backend.get_presigned_url("identity-docs/u1/doc.pdf", expires_in=300)
+    assert (
+        url
+        == "https://urgenthelp-bucket.s3.amazonaws.com/identity-docs/u1/doc.pdf?X-Amz-Expires=300"
+    )
+    assert fake_client.presigned_calls == [
+        ("get_object", {"Bucket": "urgenthelp-bucket", "Key": "identity-docs/u1/doc.pdf"}, 300)
+    ]
+    assert await s3_backend.get_presigned_url("https://cdn.example.com/doc.pdf") == (
+        "https://cdn.example.com/doc.pdf"
+    )
+    with pytest.raises(StorageError):
+        await s3_backend.get_presigned_url("identity-docs/u1/doc.pdf", expires_in=0)
+
+    failing_s3 = S3StorageBackend(
+        bucket="urgenthelp-bucket",
+        region="eu-west-1",
+        client=_FakeS3Client(fail_presign=True),
+    )
+    with pytest.raises(StorageError) as presign_exc:
+        await failing_s3.get_presigned_url("identity-docs/u1/doc.pdf")
+    assert presign_exc.value.status_code == 502
+
+    local_backend = LocalStorageBackend(base_dir=tmp_path)
+    assert (
+        await local_backend.get_presigned_url("identity-docs/u1/doc.pdf", expires_in=600)
+        == "/storage/identity-docs/u1/doc.pdf"
+    )
+    with pytest.raises(StorageError):
+        await local_backend.get_presigned_url("identity-docs/u1/doc.pdf", expires_in=-5)
+
+    mem_backend = InMemoryStorageBackend()
+    assert (
+        await mem_backend.get_presigned_url("identity-docs/u1/doc.pdf", expires_in=600)
+        == "https://storage.test/identity-docs/u1/doc.pdf?expires_in=600"
+    )
+    assert await mem_backend.get_presigned_url("https://cdn.example.com/doc.pdf") == (
+        "https://cdn.example.com/doc.pdf"
+    )
+    with pytest.raises(StorageError):
+        await mem_backend.get_presigned_url("identity-docs/u1/doc.pdf", expires_in=0)

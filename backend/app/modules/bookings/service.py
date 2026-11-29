@@ -109,7 +109,7 @@ class BookingService:
 
     # ─── Helpers ──────────────────────────────────────────────────────────────
 
-    async def _get_active_user(
+    async def _get_user(
         self,
         user_id: uuid.UUID,
         *,
@@ -119,13 +119,22 @@ class BookingService:
         user = result.scalar_one_or_none()
         if user is None:
             raise UserNotFoundError(context={"user_id": str(user_id)})
-        if not user.is_active:
-            raise InactiveUserError(context={"user_id": str(user_id)})
         if required_role is not None and user.role != required_role:
             raise ForbiddenError(
                 detail=f"Only {required_role} accounts can perform this action.",
                 context={"user_id": str(user_id), "role": user.role},
             )
+        return user
+
+    async def _get_active_user(
+        self,
+        user_id: uuid.UUID,
+        *,
+        required_role: str | None = None,
+    ) -> User:
+        user = await self._get_user(user_id, required_role=required_role)
+        if not user.is_active:
+            raise InactiveUserError(context={"user_id": str(user_id)})
         return user
 
     async def _get_booking(
@@ -791,7 +800,7 @@ class BookingService:
         helper_id: uuid.UUID,
     ) -> BookingResponse:
         """Transition an accepted booking to en_route."""
-        await self._get_active_user(helper_id, required_role="helper")
+        await self._get_user(helper_id, required_role="helper")
         booking = await self._get_booking(booking_id, for_update=True)
 
         if booking.helper_id != helper_id:
@@ -819,7 +828,7 @@ class BookingService:
         helper_id: uuid.UUID,
     ) -> BookingResponse:
         """Transition an en_route booking to in_progress (helper arrived & started job)."""
-        await self._get_active_user(helper_id, required_role="helper")
+        await self._get_user(helper_id, required_role="helper")
         booking = await self._get_booking(booking_id, for_update=True)
 
         if booking.helper_id != helper_id:
@@ -841,7 +850,7 @@ class BookingService:
         helper_id: uuid.UUID,
     ) -> BookingResponse:
         """Transition an in_progress booking to completed and increment helper job count."""
-        await self._get_active_user(helper_id, required_role="helper")
+        await self._get_user(helper_id, required_role="helper")
         booking = await self._get_booking(booking_id, for_update=True)
 
         if booking.helper_id != helper_id:
@@ -976,8 +985,11 @@ class BookingService:
         actor_id: uuid.UUID,
     ) -> BookingResponse:
         """Fetch booking detail for customer, assigned/offered helper, or admin."""
-        actor = await self._get_active_user(actor_id)
+        actor = await self._get_user(actor_id)
         booking = await self._get_booking(booking_id)
+
+        if not actor.is_active and not (actor.role == "helper" and actor_id == booking.helper_id):
+            raise InactiveUserError(context={"user_id": str(actor_id)})
 
         offered_helper_ids = {o.helper_id for o in booking.offers}
         is_authorized = (
@@ -1074,7 +1086,7 @@ class BookingService:
         page_size: int = 20,
     ) -> PaginatedBookingsResponse:
         """List a helper's job queue (assigned bookings + pending offers)."""
-        await self._get_active_user(helper_id, required_role="helper")
+        await self._get_user(helper_id, required_role="helper")
 
         pending_offer_subq = (
             select(BookingOffer.booking_id)

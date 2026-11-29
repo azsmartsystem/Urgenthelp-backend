@@ -14,6 +14,7 @@ from app.core.exceptions import (
     ForbiddenError,
     HelperBusyError,
     HelperNotFoundError,
+    InactiveUserError,
     NoAvailableHelpersError,
 )
 from app.core.security import TokenPayload, get_current_user
@@ -1083,3 +1084,90 @@ def test_bookings_list_filter_validation_and_reschedule_router() -> None:
         mock_service.reschedule_booking.assert_awaited_once()
     finally:
         app.dependency_overrides.clear()
+
+
+@pytest.mark.asyncio
+async def test_suspended_helper_can_drain_assigned_booking_but_cannot_accept_offers() -> None:
+    customer = _make_user(role="customer")
+    suspended_helper = _make_user(role="helper", is_active=False, full_name="Suspended Helper")
+    cat = _make_category()
+    profile = _make_profile(suspended_helper, completed_jobs_count=2)
+
+    assigned = _make_booking(
+        customer,
+        cat,
+        status="accepted",
+        helper_id=suspended_helper.id,
+    )
+
+    # 1. Suspended helper can transition accepted -> en_route -> in_progress -> completed
+    db_drain = AsyncMock()
+    db_drain.execute = AsyncMock(
+        side_effect=[
+            _scalar_result(suspended_helper),
+            _scalar_result(assigned),
+            _scalar_result(suspended_helper),
+            _scalar_result(assigned),
+            _scalar_result(suspended_helper),
+            _scalar_result(assigned),
+            _scalar_result(profile),
+        ]
+    )
+    svc_drain = BookingService(db=db_drain, push_provider=MockPushProvider())
+    res_en_route = await svc_drain.mark_en_route(assigned.id, suspended_helper.id)
+    assert res_en_route.status == "en_route"
+    res_started = await svc_drain.start_booking(assigned.id, suspended_helper.id)
+    assert res_started.status == "in_progress"
+    res_completed = await svc_drain.complete_booking(assigned.id, suspended_helper.id)
+    assert res_completed.status == "completed"
+    assert profile.completed_jobs_count == 3
+
+    # 2. Suspended helper can view their assigned booking and list their queue
+    db_read = AsyncMock()
+    db_read.execute = AsyncMock(
+        side_effect=[
+            _scalar_result(suspended_helper),
+            _scalar_result(assigned),
+            _scalar_result(suspended_helper),
+            _scalar_one_result(1),
+            _scalars_all_result([assigned]),
+        ]
+    )
+    svc_read = BookingService(db=db_read, push_provider=MockPushProvider())
+    detail = await svc_read.get_booking(assigned.id, suspended_helper.id)
+    assert detail.id == assigned.id
+    queue = await svc_read.list_helper_bookings(suspended_helper.id)
+    assert queue.total == 1
+
+    # 3. Suspended helper CANNOT view a booking where they only have a pending offer
+    offer_only_booking = _make_booking(
+        customer,
+        cat,
+        status="matched",
+        offers=[
+            BookingOffer(
+                id=uuid.uuid4(),
+                booking_id=uuid.uuid4(),
+                helper_id=suspended_helper.id,
+                match_score=0.9,
+                rank=1,
+                status="pending",
+            )
+        ],
+    )
+    db_offer_view = AsyncMock()
+    db_offer_view.execute = AsyncMock(
+        side_effect=[_scalar_result(suspended_helper), _scalar_result(offer_only_booking)]
+    )
+    with pytest.raises(InactiveUserError):
+        await BookingService(db=db_offer_view, push_provider=MockPushProvider()).get_booking(
+            offer_only_booking.id, suspended_helper.id
+        )
+
+    # 4. Suspended helper CANNOT accept a pending offer
+    db_accept = AsyncMock()
+    db_accept.execute = AsyncMock(return_value=_scalar_result(suspended_helper))
+    with pytest.raises(InactiveUserError):
+        await BookingService(db=db_accept, push_provider=MockPushProvider()).accept_booking(
+            offer_only_booking.id, suspended_helper.id
+        )

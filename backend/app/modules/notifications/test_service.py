@@ -555,7 +555,7 @@ def test_registry_constants_and_helpers() -> None:
     )
 
     assert VALID_CHANNELS == ("push", "email", "sms")
-    assert len(EVENT_REGISTRY) == 10
+    assert len(EVENT_REGISTRY) == 12
     assert len(DEFAULT_PREFERENCES) == len(VALID_CHANNELS) * len(EVENT_REGISTRY)
 
     for (channel, event_type), default_enabled in DEFAULT_PREFERENCES.items():
@@ -569,6 +569,8 @@ def test_registry_constants_and_helpers() -> None:
         validate_channel("in_app")
 
     assert get_event_class("password.reset") == EventClass.TRANSACTIONAL
+    assert get_event_class("verification.approved") == EventClass.TRANSACTIONAL
+    assert get_event_class("verification.rejected") == EventClass.TRANSACTIONAL
     assert get_event_class("account.deleted") == EventClass.SYSTEM_CRITICAL
     assert get_event_class("booking.matched") == EventClass.PREFERENTIAL
     with pytest.raises(InvalidNotificationEventError):

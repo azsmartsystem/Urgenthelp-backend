@@ -27,6 +27,8 @@ EVENT_REGISTRY: dict[str, EventClass] = {
     "otp.sent": EventClass.TRANSACTIONAL,
     "payment.received": EventClass.TRANSACTIONAL,
     "security.alert": EventClass.TRANSACTIONAL,
+    "verification.approved": EventClass.TRANSACTIONAL,
+    "verification.rejected": EventClass.TRANSACTIONAL,
     "booking.matched": EventClass.PREFERENTIAL,
     "booking.offer": EventClass.PREFERENTIAL,
     "review.request": EventClass.PREFERENTIAL,

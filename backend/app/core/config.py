@@ -65,6 +65,7 @@ class Settings(BaseSettings):
     AWS_S3_BUCKET: str | None = None
     AWS_S3_REGION: str = "us-east-1"
     AWS_S3_ENDPOINT_URL: AnyHttpUrl | None = None  # set for Cloudflare R2
+    S3_PRESIGNED_URL_EXPIRE_SECONDS: int = Field(default=900, ge=60, le=86400)
 
     # ── Firebase (Push Notifications) ─────────────────────────────────────────
     FIREBASE_CREDENTIALS_JSON: str  # path to service account JSON file

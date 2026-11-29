@@ -29,6 +29,7 @@ from app.core.storage import InMemoryStorageBackend
 from app.db.redis import get_redis
 from app.db.session import get_db
 from app.main import app
+from app.modules.admin.router import _get_storage_backend as _get_admin_storage_backend
 from app.modules.users.router import _get_storage_backend
 from httpx import ASGITransport, AsyncClient
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, create_async_engine
@@ -176,6 +177,7 @@ async def integration_client(
     app.dependency_overrides[get_db] = _override_db
     app.dependency_overrides[get_redis] = _override_redis
     app.dependency_overrides[_get_storage_backend] = lambda: storage
+    app.dependency_overrides[_get_admin_storage_backend] = lambda: storage
 
     transport = ASGITransport(app=app)
     try:

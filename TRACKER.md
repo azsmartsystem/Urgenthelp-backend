@@ -238,43 +238,44 @@
 
 #### 🎯 Tasks
 
-- [ ] **Admin — User Management**
-  - [ ] `GET /api/v1/admin/users` — list all users, filter by role/status (paginated)
-  - [ ] `GET /api/v1/admin/users/{id}` — full user detail
-  - [ ] `POST /api/v1/admin/users/{id}/suspend` — suspend account
-  - [ ] `POST /api/v1/admin/users/{id}/activate` — reactivate
+- [x] **Admin — User Management** *(Done — Nov 29)*
+  - [x] `GET /api/v1/admin/users` — list all users, filter by role/status (paginated)
+  - [x] `GET /api/v1/admin/users/{id}` — full user detail
+  - [x] `POST /api/v1/admin/users/{id}/suspend` — suspend account (expires pending offers, drains in-flight bookings)
+  - [x] `POST /api/v1/admin/users/{id}/activate` — reactivate
   - **Est. Time:** 4h | **Blocker?** ❌ None
 
-- [ ] **Admin — Identity Verification Queue**
-  - [ ] `GET /api/v1/admin/verifications` — pending ID reviews
-  - [ ] `POST /api/v1/admin/verifications/{id}/approve`
-  - [ ] `POST /api/v1/admin/verifications/{id}/reject`
-  - [ ] Approved → sets `is_id_verified = True`, sends notification
+- [x] **Admin — Identity Verification Queue** *(Done — Nov 29)*
+  - [x] `GET /api/v1/admin/verifications` — pending ID reviews (with presigned document URLs)
+  - [x] `POST /api/v1/admin/verifications/{id}/approve`
+  - [x] `POST /api/v1/admin/verifications/{id}/reject`
+  - [x] Approved → sets `is_id_verified = True`, sends verified-email notification
   - **Est. Time:** 3h | **Blocker?** ❌ None
 
-- [ ] **Admin — Category Management**
-  - [ ] `POST /api/v1/admin/categories` — create new category
-  - [ ] `PUT /api/v1/admin/categories/{id}` — update (name, base price, active)
-  - [ ] `DELETE /api/v1/admin/categories/{id}` — soft delete
+- [x] **Admin — Category Management** *(Done — Nov 29)*
+  - [x] `GET /api/v1/admin/categories` — list all categories (including soft-deleted)
+  - [x] `POST /api/v1/admin/categories` — create new category
+  - [x] `PUT /api/v1/admin/categories/{id}` — update (name, base price, active)
+  - [x] `DELETE /api/v1/admin/categories/{id}` — soft delete
   - **Est. Time:** 3h | **Blocker?** ❌ None
 
-- [ ] **Admin — Bookings Overview**
-  - [ ] `GET /api/v1/admin/bookings` — all bookings, filter by status/date
-  - [ ] `GET /api/v1/admin/bookings/stats` — count by status, this week vs last week
+- [x] **Admin — Bookings Overview** *(Done — Nov 29)*
+  - [x] `GET /api/v1/admin/bookings` — all bookings, filter by status/date/category
+  - [x] `GET /api/v1/admin/bookings/stats` — count by status, rolling 7-day this week vs last week
   - **Est. Time:** 3h | **Blocker?** ❌ None
 
 - [ ] **M1 Review Prep**
-  - [ ] Run `uv run pytest --cov` — confirm ≥80% coverage
-  - [ ] Run `uv run mypy app/` — confirm zero errors
+  - [x] Run `uv run pytest --cov` — confirm ≥80% coverage
+  - [x] Run `uv run mypy app/` — confirm zero errors
   - [ ] Test all endpoints via `/docs` Swagger UI
   - [ ] Record short Loom demo for client
   - **Est. Time:** 4h | **Blocker?** ❌ None
 
 **Week 4 Goals:**
 
-- [ ] Admin can see all users, approve ID verifications, manage categories
+- [x] Admin can see all users, approve ID verifications, manage categories
 - [ ] M1 demo video recorded
-- [ ] Test coverage ≥80%, mypy clean
+- [x] Test coverage ≥80%, mypy clean
 
 ---
 
@@ -600,7 +601,7 @@
 | W1 (Auth) | 14h | — | ✅ Auth, OTP, recovery, notifications | Done Nov 17 |
 | W2 | 18h | — | ✅ Users, helpers, categories, ID upload | Done Nov 19 |
 | W3 | 18h | — | ✅ Bookings lifecycle, dual matching, busy flag | Done Nov 22 |
-| W4 | 17h | — | ⏳ | |
+| W4 | 17h | — | ✅ Admin APIs (users, KYC, categories, bookings/stats, CLI) | Done Nov 29 |
 | W5 | 18h | — | ⏳ | |
 | W6 | 12h | — | ⏳ | |
 | W7 | 10h | — | ⏳ | |

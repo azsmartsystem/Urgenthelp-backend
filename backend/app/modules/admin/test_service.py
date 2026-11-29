@@ -1,0 +1,660 @@
+"""Unit and router tests for AdminService, schemas, and admin bootstrap CLI."""
+
+import uuid
+from datetime import UTC, datetime, timedelta
+from unittest.mock import AsyncMock, MagicMock
+
+import pytest
+from app.core.exceptions import (
+    CategoryAlreadyExistsError,
+    CategoryNotFoundError,
+    EmailNotVerifiedError,
+    ForbiddenError,
+    UserNotFoundError,
+    VerificationAlreadyReviewedError,
+    VerificationNotFoundError,
+)
+from app.core.security import TokenPayload, get_current_user
+from app.core.storage import InMemoryStorageBackend
+from app.main import app
+from app.modules.admin.router import _get_service as _get_admin_service
+from app.modules.admin.schemas import (
+    CreateCategoryRequest,
+    RejectVerificationRequest,
+    UpdateCategoryRequest,
+)
+from app.modules.admin.service import AdminService
+from app.modules.bookings.model import Booking, BookingOffer
+from app.modules.categories.model import ServiceCategory
+from app.modules.helpers.model import HelperProfile
+from app.modules.notifications.email import MockEmailProvider
+from app.modules.notifications.service import NotificationService
+from app.modules.users.model import IdentityVerification, User
+from fastapi.testclient import TestClient
+from pydantic import ValidationError
+from scripts.create_admin import create_admin_user
+from sqlalchemy.exc import IntegrityError
+
+
+def _scalar_result(value: object) -> MagicMock:
+    res = MagicMock()
+    res.scalar_one_or_none.return_value = value
+    res.scalar_one.return_value = value
+    return res
+
+
+def _scalars_result(values: list[object]) -> MagicMock:
+    scalars = MagicMock()
+    scalars.all.return_value = values
+    res = MagicMock()
+    res.scalars.return_value = scalars
+    return res
+
+
+def _rows_result(rows: list[tuple[object, ...]]) -> MagicMock:
+    res = MagicMock()
+    res.all.return_value = rows
+    return res
+
+
+def _make_user(
+    *,
+    user_id: uuid.UUID | None = None,
+    role: str = "helper",
+    phone: str = "2348012345678",
+    email: str | None = "helper@example.com",
+    email_verified: bool = True,
+    is_active: bool = True,
+    is_id_verified: bool = False,
+    full_name: str = "Tunde Bakare",
+) -> User:
+    now = datetime.now(UTC)
+    return User(
+        id=user_id or uuid.uuid4(),
+        phone=phone,
+        email=email,
+        email_verified_at=now if email_verified else None,
+        full_name=full_name,
+        hashed_password="hash",
+        role=role,
+        is_active=is_active,
+        is_id_verified=is_id_verified,
+        is_phone_verified=True,
+        phone_verified_at=now,
+        trust_score=75.0,
+        profile_photo_url="public/profile-photos/u1/avatar.jpg",
+        created_at=now,
+        updated_at=now,
+    )
+
+
+def _make_category(
+    *,
+    name: str = "Plumbing",
+    slug: str = "plumbing",
+    base_price_ngn: float = 8000.0,
+    is_active: bool = True,
+) -> ServiceCategory:
+    return ServiceCategory(
+        id=uuid.uuid4(),
+        name=name,
+        slug=slug,
+        description="Pipe repairs",
+        base_price_ngn=base_price_ngn,
+        is_active=is_active,
+    )
+
+
+def _make_verification(
+    user: User,
+    *,
+    status: str = "pending",
+    document_type: str = "nin",
+) -> IdentityVerification:
+    now = datetime.now(UTC)
+    return IdentityVerification(
+        id=uuid.uuid4(),
+        user_id=user.id,
+        document_type=document_type,
+        document_url=f"identity-docs/{user.id}/doc.pdf",
+        status=status,
+        rejection_reason=None,
+        reviewed_by=None,
+        reviewed_at=None,
+        created_at=now,
+        updated_at=now,
+    )
+
+
+def _build_admin_service(
+    db: AsyncMock,
+    *,
+    email_provider: MockEmailProvider | None = None,
+) -> tuple[AdminService, InMemoryStorageBackend, MockEmailProvider]:
+    db.begin_nested = MagicMock(return_value=AsyncMock())
+    storage = InMemoryStorageBackend()
+    email_prov = email_provider or MockEmailProvider()
+    notif_service = NotificationService(email_provider=email_prov, db=db)
+    service = AdminService(
+        db=db,
+        storage_backend=storage,
+        notification_service=notif_service,
+        presigned_url_expire_seconds=900,
+    )
+    return service, storage, email_prov
+
+
+# ─── Schema Validation Tests ──────────────────────────────────────────────────
+
+
+def test_admin_schemas_validation_and_slug_generation() -> None:
+    cat_req = CreateCategoryRequest(name="Generator Repair", base_price_ngn=12000)
+    assert cat_req.slug == "generator-repair"
+    assert cat_req.base_price_ngn == 12000.0
+
+    with pytest.raises(ValidationError):
+        CreateCategoryRequest(name="A", base_price_ngn=5000)
+
+    with pytest.raises(ValidationError):
+        CreateCategoryRequest(name="Solar", slug="BAD SLUG!", base_price_ngn=5000)
+
+    with pytest.raises(ValidationError):
+        UpdateCategoryRequest(name=None)
+
+    with pytest.raises(ValidationError):
+        RejectVerificationRequest(rejection_reason="   no  ")
+
+    ok_reject = RejectVerificationRequest(rejection_reason="  Document photo is blurry  ")
+    assert ok_reject.rejection_reason == "Document photo is blurry"
+
+
+# ─── User Management Tests ────────────────────────────────────────────────────
+
+
+@pytest.mark.asyncio
+async def test_list_users_and_get_user_detail() -> None:
+    user = _make_user(role="helper")
+    cat = _make_category()
+    profile = HelperProfile(
+        id=uuid.uuid4(),
+        user_id=user.id,
+        bio="Experienced plumber",
+        nearest_landmark="Lekki Phase 1",
+        service_radius_km=10.0,
+        is_available=True,
+        certifications=["COREN"],
+        avg_rating=4.8,
+        completed_jobs_count=12,
+    )
+    profile.categories = [cat]
+    verif = _make_verification(user, status="approved")
+
+    db = AsyncMock()
+    db.execute = AsyncMock(
+        side_effect=[
+            _scalar_result(1),
+            _scalars_result([user]),
+            _scalar_result(user),
+            _scalar_result(profile),
+            _scalar_result(verif),
+            _scalar_result(2),
+        ]
+    )
+    svc, _, _ = _build_admin_service(db)
+
+    listed = await svc.list_users(role="helper", is_active=True, search="Tunde%_")
+    assert listed.total == 1
+    assert listed.items[0].id == user.id
+    assert (
+        listed.items[0].profile_photo_url
+        == "https://storage.test/public/profile-photos/u1/avatar.jpg"
+    )
+
+    detail = await svc.get_user_detail(user.id)
+    assert detail.active_bookings_count == 2
+    assert detail.helper_profile is not None
+    assert detail.helper_profile.categories[0].slug == "plumbing"
+    assert detail.latest_verification is not None
+    assert detail.latest_verification.id == verif.id
+
+
+@pytest.mark.asyncio
+async def test_get_user_detail_not_found() -> None:
+    db = AsyncMock()
+    db.execute = AsyncMock(return_value=_scalar_result(None))
+    svc, _, _ = _build_admin_service(db)
+    with pytest.raises(UserNotFoundError):
+        await svc.get_user_detail(uuid.uuid4())
+
+
+@pytest.mark.asyncio
+async def test_suspend_and_activate_user_drains_pending_offers() -> None:
+    admin_id = uuid.uuid4()
+    customer = _make_user(role="customer", full_name="Adaeze")
+    helper = _make_user(role="helper", is_active=True)
+    other_helper = _make_user(role="helper", phone="2348099999999")
+    cat = _make_category()
+
+    # Booking 1: matched only to suspended helper -> reverts to requested
+    booking_only_target = Booking(
+        id=uuid.uuid4(),
+        customer_id=customer.id,
+        category_id=cat.id,
+        status="matched",
+        urgency="standard",
+        duration_hours=1.0,
+        matching_mode="auto",
+        address="Ikoyi, Lagos",
+        latitude=6.45,
+        longitude=3.43,
+        created_at=datetime.now(UTC),
+        updated_at=datetime.now(UTC),
+    )
+    offer_1 = BookingOffer(
+        id=uuid.uuid4(),
+        booking_id=booking_only_target.id,
+        helper_id=helper.id,
+        match_score=0.9,
+        rank=1,
+        status="pending",
+    )
+    booking_only_target.offers = [offer_1]
+
+    # Booking 2: matched with another pending offer -> stays matched
+    booking_with_other = Booking(
+        id=uuid.uuid4(),
+        customer_id=customer.id,
+        category_id=cat.id,
+        status="matched",
+        urgency="standard",
+        duration_hours=1.0,
+        matching_mode="auto",
+        address="VI, Lagos",
+        latitude=6.43,
+        longitude=3.42,
+        created_at=datetime.now(UTC),
+        updated_at=datetime.now(UTC),
+    )
+    offer_2a = BookingOffer(
+        id=uuid.uuid4(),
+        booking_id=booking_with_other.id,
+        helper_id=helper.id,
+        match_score=0.85,
+        rank=1,
+        status="pending",
+    )
+    offer_2b = BookingOffer(
+        id=uuid.uuid4(),
+        booking_id=booking_with_other.id,
+        helper_id=other_helper.id,
+        match_score=0.80,
+        rank=2,
+        status="pending",
+    )
+    booking_with_other.offers = [offer_2a, offer_2b]
+
+    db = AsyncMock()
+    db.execute = AsyncMock(
+        side_effect=[
+            _scalar_result(helper),
+            _scalars_result([offer_1, offer_2a]),
+            _scalars_result([booking_only_target, booking_with_other]),
+            _scalar_result(helper),
+        ]
+    )
+    svc, _, _ = _build_admin_service(db)
+
+    with pytest.raises(ForbiddenError):
+        await svc.suspend_user(admin_id, admin_id)
+
+    suspend_res = await svc.suspend_user(admin_id, helper.id)
+    assert suspend_res.user.is_active is False
+    assert suspend_res.expired_offers_count == 2
+    assert suspend_res.reverted_bookings_count == 1
+    assert offer_1.status == "expired"
+    assert offer_2a.status == "expired"
+    assert offer_2b.status == "pending"
+    assert booking_only_target.status == "requested"
+    assert booking_with_other.status == "matched"
+
+    activate_res = await svc.activate_user(admin_id, helper.id)
+    assert activate_res.user.is_active is True
+
+
+# ─── Identity Verification Queue Tests ────────────────────────────────────────
+
+
+@pytest.mark.asyncio
+async def test_list_and_review_verifications_with_verified_email_gate() -> None:
+    admin_id = uuid.uuid4()
+    verified_user = _make_user(email="kyc@example.com", email_verified=True)
+    reject_user = _make_user(
+        phone="2348077777777",
+        email="kyc-reject@example.com",
+        email_verified=True,
+        is_id_verified=True,
+    )
+    unverified_user = _make_user(
+        phone="2348088888888",
+        email="unverified@example.com",
+        email_verified=False,
+    )
+    verif_ok = _make_verification(verified_user, status="pending")
+    verif_reject = _make_verification(reject_user, status="pending")
+    verif_unverified = _make_verification(unverified_user, status="pending")
+    verif_already = _make_verification(verified_user, status="approved")
+
+    db = AsyncMock()
+    users_by_id = {
+        verified_user.id: verified_user,
+        reject_user.id: reject_user,
+        unverified_user.id: unverified_user,
+    }
+    db.get = AsyncMock(
+        side_effect=lambda model, uid: users_by_id.get(uid) if model is User else None
+    )
+    db.execute = AsyncMock(
+        side_effect=[
+            # list_verifications
+            _scalar_result(1),
+            _rows_result([(verif_ok, verified_user)]),
+            # approve_verification (success) + NotificationPreference lookup
+            _scalar_result(verif_ok),
+            _scalar_result(verified_user),
+            _scalar_result(None),
+            # reject_verification (success) + NotificationPreference lookup
+            _scalar_result(verif_reject),
+            _scalar_result(reject_user),
+            _scalar_result(None),
+            # approve_verification (unverified email -> EmailNotVerifiedError)
+            _scalar_result(verif_unverified),
+            _scalar_result(unverified_user),
+            # approve_verification (already reviewed -> VerificationAlreadyReviewedError)
+            _scalar_result(verif_already),
+            # approve_verification (missing -> VerificationNotFoundError)
+            _scalar_result(None),
+        ]
+    )
+    svc, _, email_prov = _build_admin_service(db)
+
+    listed = await svc.list_verifications(status="pending")
+    assert listed.total == 1
+    assert listed.items[0].document_url.endswith("?expires_in=900")
+    assert listed.items[0].user_email_verified is True
+
+    approved = await svc.approve_verification(admin_id, verif_ok.id)
+    assert approved.status == "approved"
+    assert verified_user.is_id_verified is True
+    assert len(email_prov.sent_emails) == 1
+    assert "approved" in str(email_prov.sent_emails[0]["subject"]).lower()
+
+    rejected = await svc.reject_verification(
+        admin_id,
+        verif_reject.id,
+        rejection_reason="Document text is unreadable.",
+    )
+    assert rejected.status == "rejected"
+    assert rejected.rejection_reason == "Document text is unreadable."
+    assert reject_user.is_id_verified is False
+    assert len(email_prov.sent_emails) == 2
+    assert "Document text is unreadable." in str(email_prov.sent_emails[1]["body"])
+
+    with pytest.raises(EmailNotVerifiedError):
+        await svc.approve_verification(admin_id, verif_unverified.id)
+
+    with pytest.raises(VerificationAlreadyReviewedError):
+        await svc.approve_verification(admin_id, verif_already.id)
+
+    with pytest.raises(VerificationNotFoundError):
+        await svc.approve_verification(admin_id, uuid.uuid4())
+
+
+# ─── Category Management Tests ────────────────────────────────────────────────
+
+
+@pytest.mark.asyncio
+async def test_category_crud_and_conflicts() -> None:
+    admin_id = uuid.uuid4()
+    existing_cat = _make_category(name="Solar Maintenance", slug="solar-maintenance")
+
+    def _assign_pk(obj: ServiceCategory) -> None:
+        obj.id = uuid.uuid4()
+
+    db = AsyncMock()
+    db.add = MagicMock(side_effect=_assign_pk)
+    db.execute = AsyncMock(
+        side_effect=[
+            _scalars_result([existing_cat]),
+            # create success: uniqueness check returns None
+            _scalar_result(None),
+            # create conflict: uniqueness check returns existing_cat
+            _scalar_result(existing_cat),
+            # update not found
+            _scalar_result(None),
+            # update success + reactivate
+            _scalar_result(existing_cat),
+            _scalar_result(None),
+            # soft delete
+            _scalar_result(existing_cat),
+        ]
+    )
+    db.refresh = AsyncMock()
+    svc, _, _ = _build_admin_service(db)
+
+    all_cats = await svc.list_categories()
+    assert len(all_cats) == 1
+
+    created = await svc.create_category(
+        admin_id,
+        CreateCategoryRequest(name="Pool Cleaning", base_price_ngn=15000),
+    )
+    assert created.slug == "pool-cleaning"
+
+    with pytest.raises(CategoryAlreadyExistsError):
+        await svc.create_category(
+            admin_id,
+            CreateCategoryRequest(name="Solar Maintenance", base_price_ngn=15000),
+        )
+
+    with pytest.raises(CategoryNotFoundError):
+        await svc.update_category(
+            admin_id, uuid.uuid4(), UpdateCategoryRequest(base_price_ngn=9000)
+        )
+
+    existing_cat.is_active = False
+    updated = await svc.update_category(
+        admin_id,
+        existing_cat.id,
+        UpdateCategoryRequest(name="Solar Care", base_price_ngn=18000, is_active=True),
+    )
+    assert updated.name == "Solar Care"
+    assert updated.is_active is True
+
+    deleted = await svc.soft_delete_category(admin_id, existing_cat.id)
+    assert deleted.is_active is False
+
+
+@pytest.mark.asyncio
+async def test_create_category_wraps_integrity_error() -> None:
+    admin_id = uuid.uuid4()
+    db = AsyncMock()
+    db.add = MagicMock()
+    db.execute = AsyncMock(return_value=_scalar_result(None))
+    db.commit = AsyncMock(side_effect=IntegrityError("dup", {}, Exception("unique")))
+    svc, _, _ = _build_admin_service(db)
+
+    with pytest.raises(CategoryAlreadyExistsError):
+        await svc.create_category(
+            admin_id,
+            CreateCategoryRequest(name="Pool Cleaning", base_price_ngn=15000),
+        )
+    db.rollback.assert_awaited_once()
+
+
+# ─── Bookings Overview & Stats Tests ──────────────────────────────────────────
+
+
+@pytest.mark.asyncio
+async def test_list_bookings_and_booking_stats() -> None:
+    customer = _make_user(role="customer", full_name="Chidi")
+    helper = _make_user(role="helper", full_name="Tunde")
+    cat = _make_category()
+    now = datetime.now(UTC)
+    booking = Booking(
+        id=uuid.uuid4(),
+        customer_id=customer.id,
+        helper_id=helper.id,
+        category_id=cat.id,
+        status="completed",
+        urgency="urgent",
+        duration_hours=2.0,
+        matching_mode="auto",
+        address="Yaba, Lagos",
+        latitude=6.5,
+        longitude=3.37,
+        min_price=10000.0,
+        recommended_price=12000.0,
+        max_price=15000.0,
+        created_at=now,
+        updated_at=now,
+    )
+    booking.category = cat
+    booking.customer = customer
+    booking.helper = helper
+    booking.offers = []
+
+    weekly_res = MagicMock()
+    weekly_res.one.return_value = (12, 8)
+
+    db = AsyncMock()
+    db.execute = AsyncMock(
+        side_effect=[
+            _scalar_result(1),
+            _scalars_result([booking]),
+            _rows_result([("completed", 5), ("requested", 2)]),
+            weekly_res,
+        ]
+    )
+    svc, _, _ = _build_admin_service(db)
+
+    listed = await svc.list_bookings(status="completed")
+    assert listed.total == 1
+    assert listed.items[0].customer_name == "Chidi"
+    assert listed.items[0].helper_name == "Tunde"
+
+    stats = await svc.get_booking_stats()
+    assert stats.total_bookings == 7
+    assert stats.counts_by_status["completed"] == 5
+    assert stats.counts_by_status["requested"] == 2
+    assert stats.counts_by_status["disputed"] == 0
+    assert stats.weekly_comparison.current_7d_count == 12
+    assert stats.weekly_comparison.previous_7d_count == 8
+    assert stats.weekly_comparison.delta == 4
+    assert stats.weekly_comparison.percent_change == 50.0
+
+
+# ─── Router RBAC & Date Validation Tests ──────────────────────────────────────
+
+
+def test_admin_router_rbac_and_booking_date_validation() -> None:
+    admin_id = uuid.uuid4()
+    now = datetime.now(UTC)
+    mock_svc = AsyncMock(spec=AdminService)
+    mock_svc.get_booking_stats = AsyncMock(
+        return_value=MagicMock(
+            total_bookings=0,
+            counts_by_status={
+                "requested": 0,
+                "matched": 0,
+                "accepted": 0,
+                "en_route": 0,
+                "in_progress": 0,
+                "completed": 0,
+                "cancelled": 0,
+                "disputed": 0,
+            },
+            weekly_comparison={
+                "current_7d_count": 0,
+                "previous_7d_count": 0,
+                "delta": 0,
+                "percent_change": None,
+            },
+            as_of=now,
+        )
+    )
+
+    client = TestClient(app)
+
+    # 1. Unauthenticated -> 401
+    assert client.get("/api/v1/admin/users").status_code == 401
+
+    # 2. Non-admin -> 403
+    app.dependency_overrides[get_current_user] = lambda: TokenPayload(
+        sub=str(admin_id),
+        role="customer",
+        iat=now,
+        exp=now + timedelta(hours=1),
+        type="access",
+    )
+    try:
+        assert client.get("/api/v1/admin/users").status_code == 403
+
+        # 3. Admin with inverted date range -> 422
+        app.dependency_overrides[get_current_user] = lambda: TokenPayload(
+            sub=str(admin_id),
+            role="admin",
+            iat=now,
+            exp=now + timedelta(hours=1),
+            type="access",
+        )
+        app.dependency_overrides[_get_admin_service] = lambda: mock_svc
+        bad_dates = client.get(
+            "/api/v1/admin/bookings",
+            params={
+                "date_from": (now + timedelta(days=2)).isoformat(),
+                "date_to": now.isoformat(),
+            },
+        )
+        assert bad_dates.status_code == 422
+        assert client.get("/api/v1/admin/bookings/stats").status_code == 200
+    finally:
+        app.dependency_overrides.clear()
+
+
+# ─── Admin Bootstrap CLI Helper Test ──────────────────────────────────────────
+
+
+@pytest.mark.asyncio
+async def test_create_admin_user_is_idempotent() -> None:
+    existing = _make_user(role="admin", phone="2348012345678")
+    db = AsyncMock()
+    db.add = MagicMock()
+    db.execute = AsyncMock(
+        side_effect=[
+            # First call: no existing phone, no existing email -> creates admin
+            _scalar_result(None),
+            _scalar_result(None),
+            # Second call: existing phone -> skips creation
+            _scalar_result(existing),
+        ]
+    )
+    user_created, created_flag = await create_admin_user(
+        session=db,
+        phone="08012345678",
+        full_name="Ops Admin",
+        password="StrongAdminPassword123!",
+        email="ops@urgenthelp.com",
+    )
+    assert created_flag is True
+    assert user_created.role == "admin"
+    assert user_created.is_phone_verified is True
+    assert user_created.email_verified_at is not None
+
+    user_skipped, skipped_flag = await create_admin_user(
+        session=db,
+        phone="+2348012345678",
+        full_name="Ops Admin",
+        password="StrongAdminPassword123!",
+    )
+    assert skipped_flag is False
+    assert user_skipped.id == existing.id

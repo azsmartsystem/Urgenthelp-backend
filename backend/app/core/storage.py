@@ -58,6 +58,10 @@ class S3ClientProtocol(Protocol):
         """Delete an object from S3."""
         ...
 
+    def generate_presigned_url(self, client_method: str, **kwargs: object) -> str:
+        """Generate a presigned URL for an S3 client operation."""
+        ...
+
 
 class StorageBackend(Protocol):
     """Abstract object storage backend protocol."""
@@ -72,6 +76,10 @@ class StorageBackend(Protocol):
 
     def get_public_url(self, key: str) -> str:
         """Resolve an object key (or pass through an HTTP/HTTPS URL) to a public URL."""
+        ...
+
+    async def get_presigned_url(self, key: str, expires_in: int = 900) -> str:
+        """Resolve an object key to a time-bounded presigned read URL."""
         ...
 
 
@@ -240,6 +248,13 @@ class S3StorageBackend:
             Key=key,
         )
 
+    def _presign_sync(self, key: str, expires_in: int) -> str:
+        return self._client.generate_presigned_url(
+            "get_object",
+            Params={"Bucket": self._bucket, "Key": key},
+            ExpiresIn=expires_in,
+        )
+
     async def upload(self, key: str, data: bytes, content_type: str) -> str:
         normalized = _normalize_key(key)
         try:
@@ -272,6 +287,24 @@ class S3StorageBackend:
         if self._endpoint_url is not None:
             return f"{self._endpoint_url}/{self._bucket}/{normalized}"
         return f"https://{self._bucket}.s3.{self._region}.amazonaws.com/{normalized}"
+
+    async def get_presigned_url(self, key: str, expires_in: int = 900) -> str:
+        if expires_in <= 0:
+            raise StorageError(
+                detail="Presigned URL expiration must be a positive number of seconds.",
+                context={"expires_in": expires_in},
+            )
+        if key.startswith(("https://", "http://")):
+            return key
+        normalized = _normalize_key(key)
+        try:
+            return await asyncio.to_thread(self._presign_sync, normalized, expires_in)
+        except Exception as exc:
+            logger.error("s3_presign_failed", key=normalized, error=str(exc))
+            raise StorageError(
+                detail="Failed to generate presigned URL from object storage.",
+                context={"key": normalized},
+            ) from exc
 
 
 class LocalStorageBackend:
@@ -332,6 +365,14 @@ class LocalStorageBackend:
         normalized = _normalize_key(key)
         return f"{self._base_url}/{normalized}"
 
+    async def get_presigned_url(self, key: str, expires_in: int = 900) -> str:
+        if expires_in <= 0:
+            raise StorageError(
+                detail="Presigned URL expiration must be a positive number of seconds.",
+                context={"expires_in": expires_in},
+            )
+        return self.get_public_url(key)
+
 
 class InMemoryStorageBackend:
     """In-memory object storage backend for deterministic offline tests."""
@@ -354,6 +395,16 @@ class InMemoryStorageBackend:
             return key
         normalized = _normalize_key(key)
         return f"{self._base_url}/{normalized}"
+
+    async def get_presigned_url(self, key: str, expires_in: int = 900) -> str:
+        if expires_in <= 0:
+            raise StorageError(
+                detail="Presigned URL expiration must be a positive number of seconds.",
+                context={"expires_in": expires_in},
+            )
+        if key.startswith(("https://", "http://")):
+            return key
+        return f"{self.get_public_url(key)}?expires_in={expires_in}"
 
     def get_object(self, key: str) -> tuple[bytes, str] | None:
         """Return stored ``(bytes, content_type)`` for ``key``, or ``None``."""
