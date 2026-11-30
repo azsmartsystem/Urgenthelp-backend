@@ -22,6 +22,7 @@ from app.core.exceptions import (
     StorageError,
     UserNotFoundError,
 )
+from app.core.geocoding import GeocodingService, get_geocoding_service
 from app.core.storage import (
     MAX_IDENTITY_DOCUMENT_BYTES,
     MAX_PROFILE_PHOTO_BYTES,
@@ -65,6 +66,7 @@ class UserService:
         settings: Settings | None = None,
         notification_service: NotificationService | None = None,
         storage_backend: StorageBackend | None = None,
+        geocoding_service: GeocodingService | None = None,
     ) -> None:
         self._db = db
         self._redis = redis_client
@@ -73,6 +75,10 @@ class UserService:
             settings=self._settings
         )
         self._storage_backend = storage_backend or get_storage_backend(self._settings)
+        self._geocoding_service = geocoding_service or get_geocoding_service(
+            settings=self._settings,
+            redis_client=self._redis,
+        )
 
     async def _get_active_user(self, user_id: uuid.UUID) -> User:
         user = await self._db.get(User, user_id)
@@ -118,25 +124,62 @@ class UserService:
         user = await self._get_active_user(user_id)
         fields_set = payload.model_fields_set
 
+        has_coords = (
+            "latitude" in fields_set
+            and "longitude" in fields_set
+            and payload.latitude is not None
+            and payload.longitude is not None
+        )
+        address_in_payload = "address" in fields_set
+        explicit_manual_address = address_in_payload and payload.address is not None
+        explicit_clear_or_replace = address_in_payload and payload.address is None
+        needs_reverse_geocode = has_coords and (
+            explicit_clear_or_replace
+            or (not address_in_payload and not (user.address or "").strip())
+        )
+
+        # Resolve outside any DB transaction/commit so external HTTP latency never holds locks.
+        resolved_address: str | None = None
+        if needs_reverse_geocode and payload.latitude is not None and payload.longitude is not None:
+            resolved_address = await self._geocoding_service.reverse_geocode(
+                payload.latitude,
+                payload.longitude,
+            )
+
         if "full_name" in fields_set and payload.full_name is not None:
             user.full_name = payload.full_name
-        if "address" in fields_set:
-            user.address = payload.address
         if "address_type" in fields_set:
             user.address_type = payload.address_type
         if "latitude" in fields_set and "longitude" in fields_set:
             user.latitude = payload.latitude
             user.longitude = payload.longitude
 
+        if explicit_manual_address:
+            user.address = payload.address
+        elif needs_reverse_geocode:
+            user.address = resolved_address
+        elif explicit_clear_or_replace:
+            user.address = None
+
         if fields_set:
             await self._db.commit()
             await self._db.refresh(user)
 
-        logger.info(
-            "user_profile_updated",
-            user_id=str(user_id),
-            updated_fields=sorted(fields_set),
-        )
+        if needs_reverse_geocode:
+            logger.info(
+                "user_profile_updated",
+                user_id=str(user_id),
+                updated_fields=sorted(fields_set),
+                reverse_geocoded=True,
+                address_resolved=resolved_address is not None,
+            )
+        else:
+            logger.info(
+                "user_profile_updated",
+                user_id=str(user_id),
+                updated_fields=sorted(fields_set),
+                reverse_geocoded=False,
+            )
         return self._to_profile_response(user)
 
     async def upload_profile_photo(

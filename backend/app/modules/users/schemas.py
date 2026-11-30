@@ -25,7 +25,14 @@ class UserProfileResponse(AppBaseModel):
     email_verified_at: datetime | None = None
     phone_verified_at: datetime | None = None
     trust_score: float
-    address: str | None = None
+    address: str | None = Field(
+        default=None,
+        description=(
+            "Human-readable street/area or manually entered address. "
+            "For GPS-only updates, resolved server-side from coordinates; "
+            "returns null when no address is saved or reverse-geocoding fails."
+        ),
+    )
     address_type: AddressType | None = None
     latitude: float | None = None
     longitude: float | None = None
@@ -43,7 +50,18 @@ class UpdateProfileRequest(AppBaseModel):
     )
 
     full_name: str | None = Field(default=None, min_length=2, max_length=100)
-    address: str | None = Field(default=None, min_length=1, max_length=500)
+    address: str | None = Field(
+        default=None,
+        max_length=500,
+        description=(
+            "Street/area or manually entered address. Provide a non-empty string to save a "
+            "manual address. Omit when sending latitude/longitude to preserve an existing manual "
+            "address (or auto-resolve when no address is saved yet). Send null or an empty string "
+            "alongside latitude/longitude to replace any saved address with a reverse-geocoded "
+            "area/street (persisting null if lookup fails). Empty strings without coordinates are "
+            "rejected with 422."
+        ),
+    )
     address_type: AddressType | None = Field(default=None)
     latitude: float | None = Field(default=None, ge=-90.0, le=90.0)
     longitude: float | None = Field(default=None, ge=-180.0, le=180.0)
@@ -63,10 +81,7 @@ class UpdateProfileRequest(AppBaseModel):
     def validate_address(cls, v: str | None) -> str | None:
         if v is None:
             return None
-        stripped = v.strip()
-        if not stripped:
-            raise ValueError("Address cannot be blank.")
-        return stripped
+        return v.strip()
 
     @field_validator("address_type", mode="before")
     @classmethod
@@ -97,6 +112,12 @@ class UpdateProfileRequest(AppBaseModel):
         if self.latitude is not None and self.longitude is not None:
             if self.latitude == 0.0 and self.longitude == 0.0:
                 raise ValueError("Coordinates (0.0, 0.0) are not allowed.")
+
+        if self.address == "":
+            if self.latitude is not None and self.longitude is not None:
+                self.address = None
+            else:
+                raise ValueError("Address cannot be blank.")
 
         return self
 

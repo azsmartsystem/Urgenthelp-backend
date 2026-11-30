@@ -7,6 +7,7 @@ from typing import Annotated, Literal
 import redis.asyncio as aioredis
 from app.core.config import Settings, get_settings
 from app.core.exceptions import InvalidTokenError
+from app.core.geocoding import GeocodingService, get_geocoding_service
 from app.core.security import TokenPayload, get_current_user
 from app.core.storage import StorageBackend, get_storage_backend
 from app.db.redis import get_redis
@@ -86,12 +87,20 @@ def _get_storage_backend(
     )
 
 
+def _get_geocoding_service(
+    settings: Annotated[Settings, Depends(get_settings)],
+    redis_client: Annotated[aioredis.Redis, Depends(get_redis)],
+) -> GeocodingService:
+    return get_geocoding_service(settings=settings, redis_client=redis_client)
+
+
 def _get_service(
     db: Annotated[AsyncSession, Depends(get_db)],
     redis_client: Annotated[aioredis.Redis, Depends(get_redis)],
     settings: Annotated[Settings, Depends(get_settings)],
     notification_service: Annotated[NotificationService, Depends(_get_notification_service)],
     storage_backend: Annotated[StorageBackend | None, Depends(_get_storage_backend)] = None,
+    geocoding_service: Annotated[GeocodingService | None, Depends(_get_geocoding_service)] = None,
 ) -> UserService:
     return UserService(
         db=db,
@@ -99,6 +108,7 @@ def _get_service(
         settings=settings,
         notification_service=notification_service,
         storage_backend=storage_backend,
+        geocoding_service=geocoding_service,
     )
 
 
@@ -114,7 +124,7 @@ async def get_me(
     current_user: Annotated[TokenPayload, Depends(get_current_user)],
     service: Annotated[UserService, Depends(_get_service)],
 ) -> UserProfileResponse:
-    """Return the authenticated user's profile."""
+    """Return the authenticated user's saved profile, including address and coordinates."""
     return await service.get_me(user_id=_parse_user_id(current_user))
 
 
@@ -124,7 +134,15 @@ async def update_profile(
     current_user: Annotated[TokenPayload, Depends(get_current_user)],
     service: Annotated[UserService, Depends(_get_service)],
 ) -> UserProfileResponse:
-    """Partially update the authenticated user's profile."""
+    """Partially update the authenticated user's profile.
+
+    When `latitude` and `longitude` are provided without a non-empty `address`:
+    - If `address` is omitted and the user already has a saved address, the existing manual
+      address is preserved alongside the updated coordinates.
+    - If the user has no saved address yet, or `address` is explicitly `null` or empty `""`,
+      the server reverse-geocodes the coordinates into a street/area label and persists it
+      (persisting `address: null` if lookup fails).
+    """
     return await service.update_profile(
         user_id=_parse_user_id(current_user),
         payload=payload,

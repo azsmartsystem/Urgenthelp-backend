@@ -20,6 +20,7 @@ from app.modules.admin.router import router as admin_router
 from app.modules.auth.router import router as auth_router
 from app.modules.bookings.router import router as bookings_router
 from app.modules.categories.router import router as categories_router
+from app.modules.geo.router import router as geo_router
 from app.modules.helpers.router import router as helpers_router
 from app.modules.messaging.router import router as messaging_router
 from app.modules.notifications.router import router as notifications_router
@@ -89,6 +90,7 @@ def create_application() -> FastAPI:
     api_prefix = "/api/v1"
     application.include_router(auth_router, prefix=f"{api_prefix}/auth", tags=["Auth"])
     application.include_router(users_router, prefix=f"{api_prefix}/users", tags=["Users"])
+    application.include_router(geo_router, prefix=f"{api_prefix}/geo", tags=["Geo"])
     application.include_router(helpers_router, prefix=f"{api_prefix}/helpers", tags=["Helpers"])
     application.include_router(bookings_router, prefix=f"{api_prefix}/bookings", tags=["Bookings"])
     application.include_router(

@@ -558,7 +558,7 @@
                 "me"
               ]
             },
-            "description": "Return the authenticated user's profile."
+            "description": "Return the authenticated user's saved profile, including persisted address and coordinates."
           },
           "response": []
         },
@@ -584,7 +584,7 @@
                 "me"
               ]
             },
-            "description": "Partially update the authenticated user's profile.",
+            "description": "Partially update the authenticated user's profile.\n\nWhen `latitude` and `longitude` are provided without a non-empty `address`:\n- If `address` is omitted and the user already has a saved address, the existing manual\n  address is preserved alongside the updated coordinates.\n- If the user has no saved address yet, or `address` is explicitly `null` or empty `\"\"`,\n  the server reverse-geocodes the coordinates into a street/area label and persists it\n  (persisting `address: null` if lookup fails).",
             "body": {
               "mode": "raw",
               "raw": "{\n  \"full_name\": \"string\",\n  \"address\": \"string\",\n  \"address_type\": \"home\",\n  \"latitude\": 1.0,\n  \"longitude\": 1.0\n}",
@@ -735,6 +735,46 @@
                 }
               ]
             }
+          },
+          "response": []
+        }
+      ]
+    },
+    {
+      "name": "Geo",
+      "item": [
+        {
+          "name": "Preview reverse-geocoded area/street from coordinates",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{base_url}}/api/v1/geo/reverse",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "geo",
+                "reverse"
+              ],
+              "query": [
+                {
+                  "key": "latitude",
+                  "value": "1.0",
+                  "disabled": false,
+                  "description": "WGS84 latitude."
+                },
+                {
+                  "key": "longitude",
+                  "value": "1.0",
+                  "disabled": false,
+                  "description": "WGS84 longitude."
+                }
+              ]
+            },
+            "description": "Resolve coordinates into a human-readable street/area preview without saving.\n\nIntended for prompting users who already have a saved manual address before replacing it\nvia `PUT /api/v1/users/me`. Protected by authentication and per-user rate limiting; returns\n`address: null` when the upstream geocoding lookup fails or yields no area label."
           },
           "response": []
         }

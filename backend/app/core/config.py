@@ -70,8 +70,13 @@ class Settings(BaseSettings):
     # ── Firebase (Push Notifications) ─────────────────────────────────────────
     FIREBASE_CREDENTIALS_JSON: str  # path to service account JSON file
 
-    # ── Google Maps ───────────────────────────────────────────────────────────
-    GOOGLE_MAPS_API_KEY: str
+    # ── Geocoding / Google Maps ──────────────────────────────────────────────
+    GEOCODING_PROVIDER: Literal["nominatim", "google", "mock"] = "nominatim"
+    GEOCODING_TIMEOUT_SECONDS: float = Field(default=3.0, gt=0.1, le=30.0)
+    GEOCODING_USER_AGENT: str = "UrgentHelp/0.1 (support@urgenthelp.com)"
+    GEOCODING_CACHE_TTL_SECONDS: int = Field(default=2_592_000, ge=60)
+    GEOCODING_RATE_LIMIT_PER_MINUTE: int = Field(default=15, ge=1)
+    GOOGLE_MAPS_API_KEY: str | None = None
 
     # ── Email (transactional: password reset, verification, receipts) ─────────
     EMAIL_PROVIDER_API_KEY: str | None = None  # Resend / SendGrid / SES key
@@ -125,6 +130,7 @@ class Settings(BaseSettings):
         "TWILIO_API_KEY_SECRET",
         "TWILIO_FROM_NUMBER",
         "TWILIO_VERIFY_SERVICE_SID",
+        "GOOGLE_MAPS_API_KEY",
         mode="before",
     )
     @classmethod
@@ -186,6 +192,16 @@ class Settings(BaseSettings):
         elif self.STORAGE_PROVIDER == "memory" and self.ENVIRONMENT == "production":
             raise ValueError(
                 "STORAGE_PROVIDER cannot be 'memory' when ENVIRONMENT is 'production'."
+            )
+        return self
+
+    @model_validator(mode="after")
+    def validate_geocoding_settings(self) -> Self:
+        if self.GEOCODING_PROVIDER == "google" and not self.GOOGLE_MAPS_API_KEY:
+            raise ValueError("GOOGLE_MAPS_API_KEY must be set when GEOCODING_PROVIDER is 'google'.")
+        if self.GEOCODING_PROVIDER == "nominatim" and not self.GEOCODING_USER_AGENT.strip():
+            raise ValueError(
+                "GEOCODING_USER_AGENT must be non-empty when GEOCODING_PROVIDER is 'nominatim'."
             )
         return self
 

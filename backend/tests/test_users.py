@@ -9,6 +9,7 @@ import fakeredis.aioredis
 import pytest
 from app.core.config import Settings, get_settings
 from app.core.exceptions import StorageError
+from app.core.geocoding import GeocodingService, MockGeocodingProvider
 from app.core.security import create_access_token
 from app.core.storage import MAX_PROFILE_PHOTO_BYTES, InMemoryStorageBackend, StorageBackend
 from app.db.redis import get_redis
@@ -18,6 +19,7 @@ from app.modules.notifications.email import MockEmailProvider
 from app.modules.notifications.service import NotificationService
 from app.modules.users.model import User
 from app.modules.users.router import (
+    _get_geocoding_service,
     _get_notification_service,
     _get_service,
     _get_storage_backend,
@@ -784,3 +786,121 @@ async def test_api_post_me_photo_valid_and_error_cases(
         headers=headers,
     )
     assert resp_403.status_code == 403
+
+
+@pytest.mark.asyncio
+async def test_api_put_and_get_me_reverse_geocoding_cases(
+    users_client: tuple[AsyncClient, AsyncMock, fakeredis.aioredis.FakeRedis, MockEmailProvider],
+    test_settings: Settings,
+) -> None:
+    client, mock_db, fake_redis, _ = users_client
+    provider = MockGeocodingProvider(
+        responses={
+            (12.0123, 8.5321): "Egbe Road, Sabon Gari, Kano",
+            (12.0200, 8.5400): "Burma Road, Sabon Gari, Kano",
+        }
+    )
+
+    def override_get_geocoding_service() -> GeocodingService:
+        return GeocodingService(
+            provider=provider,
+            redis_client=fake_redis,
+            cache_ttl_seconds=test_settings.GEOCODING_CACHE_TTL_SECONDS,
+        )
+
+    app.dependency_overrides[_get_geocoding_service] = override_get_geocoding_service
+
+    user_id = uuid.uuid4()
+    user = _make_user(user_id=user_id, address=None, latitude=None, longitude=None)
+    mock_db.get.return_value = user
+    token = create_access_token(user_id=user_id, role="customer", settings=test_settings)
+    headers = {"Authorization": f"Bearer {token}"}
+
+    # 1. GPS-only profile resolves and persists street/area on PUT and GET
+    put_gps = await client.put(
+        "/api/v1/users/me",
+        json={"latitude": 12.0123, "longitude": 8.5321},
+        headers=headers,
+    )
+    assert put_gps.status_code == 200
+    assert put_gps.json()["address"] == "Egbe Road, Sabon Gari, Kano"
+    assert put_gps.json()["latitude"] == 12.0123
+    assert put_gps.json()["longitude"] == 8.5321
+
+    get_gps = await client.get("/api/v1/users/me", headers=headers)
+    assert get_gps.status_code == 200
+    assert get_gps.json()["address"] == "Egbe Road, Sabon Gari, Kano"
+
+    # 2. Manually entered address is preserved and skips geocoding
+    put_manual = await client.put(
+        "/api/v1/users/me",
+        json={
+            "address": "14 Egbe Road, black gate",
+            "latitude": 12.0123,
+            "longitude": 8.5321,
+        },
+        headers=headers,
+    )
+    assert put_manual.status_code == 200
+    assert put_manual.json()["address"] == "14 Egbe Road, black gate"
+
+    # 3. Subsequent GPS update omitting address preserves existing manual address
+    put_omit = await client.put(
+        "/api/v1/users/me",
+        json={"latitude": 12.0200, "longitude": 8.5400},
+        headers=headers,
+    )
+    assert put_omit.status_code == 200
+    assert put_omit.json()["address"] == "14 Egbe Road, black gate"
+    assert put_omit.json()["latitude"] == 12.0200
+
+    # 4. Explicit overwrite (address: null or "") with coords replaces saved address
+    put_overwrite = await client.put(
+        "/api/v1/users/me",
+        json={"address": "", "latitude": 12.0200, "longitude": 8.5400},
+        headers=headers,
+    )
+    assert put_overwrite.status_code == 200
+    assert put_overwrite.json()["address"] == "Burma Road, Sabon Gari, Kano"
+
+    # 5. Failed lookup saves coordinates and returns address: null (not "Current location"/coords)
+    put_failed = await client.put(
+        "/api/v1/users/me",
+        json={"address": None, "latitude": 6.4474, "longitude": 3.4723},
+        headers=headers,
+    )
+    assert put_failed.status_code == 200
+    failed_data = put_failed.json()
+    assert failed_data["address"] is None
+    assert failed_data["latitude"] == 6.4474
+    assert failed_data["longitude"] == 3.4723
+
+    get_failed = await client.get("/api/v1/users/me", headers=headers)
+    assert get_failed.status_code == 200
+    assert get_failed.json()["address"] is None
+    assert get_failed.json()["latitude"] == 6.4474
+
+
+def test_openapi_schema_documents_users_and_geo_reverse() -> None:
+    schema = app.openapi()
+    paths = schema["paths"]
+
+    assert "/api/v1/users/me" in paths
+    users_me = paths["/api/v1/users/me"]
+    assert "get" in users_me
+    assert "put" in users_me
+    put_desc = str(users_me["put"].get("description", ""))
+    assert "reverse-geocodes" in put_desc
+
+    assert "/api/v1/geo/reverse" in paths
+    geo_reverse = paths["/api/v1/geo/reverse"]["get"]
+    param_names = {p["name"] for p in geo_reverse["parameters"]}
+    assert param_names == {"latitude", "longitude"}
+
+    components = schema["components"]["schemas"]
+    assert "ReverseGeocodeResponse" in components
+    rev_props = components["ReverseGeocodeResponse"]["properties"]
+    assert {"latitude", "longitude", "address"}.issubset(rev_props.keys())
+
+    update_props = components["UpdateProfileRequest"]["properties"]
+    assert "reverse-geocoded" in str(update_props["address"].get("description", ""))

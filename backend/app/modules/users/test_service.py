@@ -20,6 +20,7 @@ from app.core.exceptions import (
     UnsupportedMediaTypeError,
     UserNotFoundError,
 )
+from app.core.geocoding import GeocodingService, MockGeocodingProvider
 from app.core.storage import MAX_PROFILE_PHOTO_BYTES, InMemoryStorageBackend
 from app.modules.notifications.service import NotificationService
 from app.modules.users.model import User
@@ -910,6 +911,7 @@ async def test_update_profile_not_found_and_inactive(
         {"full_name": "   "},
         {"full_name": " A"},
         {"full_name": "a" * 101},
+        {"address": ""},
         {"address": "   "},
         {"address": "a" * 501},
         {"latitude": 6.5},
@@ -1249,3 +1251,164 @@ async def test_submit_identity_verification_cleans_up_orphan_on_commit_failure(
 
     assert storage_backend._objects == {}
     mock_db.rollback.assert_awaited_once()
+
+
+# ─── Reverse-Geocoding Profile Update Tests ───────────────────────────────────
+
+
+def _build_user_service_with_geo(
+    mock_db: AsyncMock,
+    fake_redis: fakeredis.aioredis.FakeRedis,
+    settings: Settings,
+    mock_notification_service: AsyncMock,
+    storage_backend: InMemoryStorageBackend,
+    provider: MockGeocodingProvider,
+) -> UserService:
+    return UserService(
+        db=mock_db,
+        redis_client=fake_redis,
+        settings=settings,
+        notification_service=mock_notification_service,
+        storage_backend=storage_backend,
+        geocoding_service=GeocodingService(provider=provider, redis_client=fake_redis),
+    )
+
+
+@pytest.mark.asyncio
+async def test_update_profile_gps_only_resolves_and_persists_address(
+    mock_db: AsyncMock,
+    fake_redis: fakeredis.aioredis.FakeRedis,
+    settings: Settings,
+    mock_notification_service: AsyncMock,
+    storage_backend: InMemoryStorageBackend,
+) -> None:
+    provider = MockGeocodingProvider(default_address="Egbe Road, Sabon Gari, Kano")
+    service = _build_user_service_with_geo(
+        mock_db, fake_redis, settings, mock_notification_service, storage_backend, provider
+    )
+    user_id = uuid.uuid4()
+    user = _make_user(user_id=user_id, address=None, latitude=None, longitude=None)
+    mock_db.get.return_value = user
+
+    updated = await service.update_profile(
+        user_id=user_id,
+        payload=UpdateProfileRequest(latitude=12.0123, longitude=8.5321),
+    )
+    assert updated.address == "Egbe Road, Sabon Gari, Kano"
+    assert updated.latitude == 12.0123
+    assert updated.longitude == 8.5321
+    assert user.address == "Egbe Road, Sabon Gari, Kano"
+    assert provider.calls == [(12.0123, 8.5321)]
+
+    fetched = await service.get_me(user_id=user_id)
+    assert fetched.address == "Egbe Road, Sabon Gari, Kano"
+
+
+@pytest.mark.asyncio
+async def test_update_profile_gps_with_empty_address_triggers_reverse_geocode(
+    mock_db: AsyncMock,
+    fake_redis: fakeredis.aioredis.FakeRedis,
+    settings: Settings,
+    mock_notification_service: AsyncMock,
+    storage_backend: InMemoryStorageBackend,
+) -> None:
+    provider = MockGeocodingProvider(default_address="Burma Road, Sabon Gari, Kano")
+    service = _build_user_service_with_geo(
+        mock_db, fake_redis, settings, mock_notification_service, storage_backend, provider
+    )
+    user_id = uuid.uuid4()
+    user = _make_user(user_id=user_id, address=None)
+    mock_db.get.return_value = user
+
+    updated = await service.update_profile(
+        user_id=user_id,
+        payload=UpdateProfileRequest(address="   ", latitude=12.015, longitude=8.535),
+    )
+    assert updated.address == "Burma Road, Sabon Gari, Kano"
+    assert len(provider.calls) == 1
+
+
+@pytest.mark.asyncio
+async def test_update_profile_preserves_manual_address_when_provided_or_omitted(
+    mock_db: AsyncMock,
+    fake_redis: fakeredis.aioredis.FakeRedis,
+    settings: Settings,
+    mock_notification_service: AsyncMock,
+    storage_backend: InMemoryStorageBackend,
+) -> None:
+    provider = MockGeocodingProvider(default_address="Burma Road, Sabon Gari, Kano")
+    service = _build_user_service_with_geo(
+        mock_db, fake_redis, settings, mock_notification_service, storage_backend, provider
+    )
+    user_id = uuid.uuid4()
+    user = _make_user(user_id=user_id, address=None)
+    mock_db.get.return_value = user
+
+    # 1. Manual address + coords skips reverse geocoding
+    manual_resp = await service.update_profile(
+        user_id=user_id,
+        payload=UpdateProfileRequest(
+            address="14 Egbe Road, opposite the mosque",
+            latitude=12.0123,
+            longitude=8.5321,
+        ),
+    )
+    assert manual_resp.address == "14 Egbe Road, opposite the mosque"
+    assert provider.calls == []
+
+    # 2. Sending new coords while omitting address preserves existing manual address
+    omitted_resp = await service.update_profile(
+        user_id=user_id,
+        payload=UpdateProfileRequest(latitude=12.0200, longitude=8.5400),
+    )
+    assert omitted_resp.address == "14 Egbe Road, opposite the mosque"
+    assert omitted_resp.latitude == 12.0200
+    assert omitted_resp.longitude == 8.5400
+    assert provider.calls == []
+
+
+@pytest.mark.asyncio
+async def test_update_profile_explicit_overwrite_and_failed_lookup_behavior(
+    mock_db: AsyncMock,
+    fake_redis: fakeredis.aioredis.FakeRedis,
+    settings: Settings,
+    mock_notification_service: AsyncMock,
+    storage_backend: InMemoryStorageBackend,
+) -> None:
+    provider = MockGeocodingProvider(
+        responses={(12.02, 8.54): "Burma Road, Sabon Gari, Kano"},
+        should_fail=False,
+    )
+    service = _build_user_service_with_geo(
+        mock_db, fake_redis, settings, mock_notification_service, storage_backend, provider
+    )
+    user_id = uuid.uuid4()
+    user = _make_user(user_id=user_id, address="14 Egbe Road, opposite the mosque")
+    mock_db.get.return_value = user
+
+    # Explicit null address + coords overwrites saved manual address with resolved street/area
+    overwritten = await service.update_profile(
+        user_id=user_id,
+        payload=UpdateProfileRequest(address=None, latitude=12.02, longitude=8.54),
+    )
+    assert overwritten.address == "Burma Road, Sabon Gari, Kano"
+    assert overwritten.latitude == 12.02
+    assert overwritten.longitude == 8.54
+
+    # Failed lookup saves coordinates and sets address to None (never "Current location" or coords)
+    failing_service = _build_user_service_with_geo(
+        mock_db,
+        fake_redis,
+        settings,
+        mock_notification_service,
+        storage_backend,
+        MockGeocodingProvider(should_fail=True),
+    )
+    failed = await failing_service.update_profile(
+        user_id=user_id,
+        payload=UpdateProfileRequest(address=None, latitude=6.4474, longitude=3.4723),
+    )
+    assert failed.address is None
+    assert failed.latitude == 6.4474
+    assert failed.longitude == 3.4723
+    assert user.address is None
