@@ -876,6 +876,7 @@ class BookingService:
             raise PaymentRequiredError(context={"booking_id": str(booking_id)})
 
         booking.status = "completed"
+        booking.completed_at = datetime.now(UTC)
 
         profile_result = await self._db.execute(
             select(HelperProfile).where(HelperProfile.user_id == helper_id)

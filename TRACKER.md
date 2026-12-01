@@ -336,34 +336,37 @@
 
 #### Tasks 005
 
-- [ ] **Migration: `conversations` + `messages` tables**
-  - [ ] Conversation linked to booking_id (1-to-1 per booking)
-  - [ ] Message: sender_id, content, type, read_at
+- [x] **Migration: `conversations` + `messages` tables** *(Done — Dec 1)*
+  - [x] Conversation linked to booking_id (1-to-1 per booking) + `bookings.completed_at` for 24h post-completion grace window
+  - [x] Message: sender_id, content, type (`text|image`), media_key, read_at
+  - [x] Alembic migration (`20261201_f6b8c3d5e729`)
   - **Est. Time:** 2h | **Blocker?** ❌ None
 
-- [ ] **WebSocket Connection Manager**
-  - [ ] `ConnectionManager` class — tracks active WS connections per user
-  - [ ] `POST /api/v1/messages/ws/{booking_id}` — WS endpoint
-  - [ ] Authenticate via JWT query param (WS headers limited)
+- [x] **WebSocket Connection Manager** *(Done — Dec 1)*
+  - [x] `ConnectionManager` class — local WS rooms + Redis Pub/Sub (`chat:booking:{booking_id}`) multi-worker fan-out + Redis TTL presence (`presence:user:{user_id}:{conn_id}`, 60s TTL refreshed on `ping`)
+  - [x] `WS /api/v1/messages/ws/{booking_id}` — WS endpoint
+  - [x] Authenticate via single-use 30s Redis `GETDEL` ticket (`POST /api/v1/messages/ws-ticket`)
   - **Est. Time:** 4h | **Blocker?** ❌ None
 
-- [ ] **Messaging Service**
-  - [ ] `MessagingService.send_message()` — persist + broadcast
-  - [ ] `MessagingService.get_history()` — paginated message history
-  - [ ] Mark messages as read
-  - [ ] Write tests (mock WS manager)
+- [x] **Messaging Service** *(Done — Dec 1)*
+  - [x] `MessagingService.send_text_message()` & `send_image_message()` (private `chat-media/` storage + 15-min presigned URLs) — persist + broadcast
+  - [x] `MessagingService.get_history()` & `list_conversations()` — paginated history & inbox with masked counterparty phones (`call_enabled: false`) and read-only admin dispute audit
+  - [x] Mark messages as read (`POST /api/v1/messages/{booking_id}/read` & WS `message.read`)
+  - [x] Write unit + Postgres/Redis integration tests
   - **Est. Time:** 4h | **Blocker?** ❌ None
 
-- [ ] **HTTP Fallback Endpoints** (for REST access)
-  - [ ] `GET /api/v1/messages/{booking_id}` — message history
-  - [ ] `POST /api/v1/messages/{booking_id}` — send (non-WS fallback)
+- [x] **HTTP Fallback Endpoints** *(Done — Dec 1)*
+  - [x] `GET /api/v1/messages/conversations` — paginated inbox
+  - [x] `GET /api/v1/messages/{booking_id}` — message history
+  - [x] `POST /api/v1/messages/{booking_id}` — send text (non-WS fallback)
+  - [x] `POST /api/v1/messages/{booking_id}/image` — image upload
   - **Est. Time:** 2h | **Blocker?** ❌ None
 
 **Week 6 Goals:**
 
-- [ ] Two users can exchange messages in real-time via WebSocket
-- [ ] Message history persisted and retrievable
-- [ ] Works with the `/docs` Swagger WS test
+- [x] Two users can exchange messages in real-time via WebSocket
+- [x] Message history persisted and retrievable
+- [x] Works with REST fallbacks, media attachments, presence, and read-only post-completion/cancellation locks
 
 ---
 
@@ -612,7 +615,7 @@
 | W3 | 18h | — | ✅ Bookings lifecycle, dual matching, busy flag | Done Nov 22 |
 | W4 | 17h | — | ✅ Admin APIs (users, KYC, categories, bookings/stats, CLI) | Done Nov 29 |
 | W5 | 18h | — | ✅ Direct Paystack escrow, bank gate, 90/10 payout, refunds | Done Nov 29 |
-| W6 | 12h | — | ⏳ | |
+| W6 | 12h | — | ✅ Real-time WS chat, Redis Pub/Sub & presence, media, 24h grace, admin audit | Done Dec 1 |
 | W7 | 10h | — | ⏳ | |
 | W8 | 16h | — | ⏳ | |
 | W9 | 10h | — | ⏳ | |

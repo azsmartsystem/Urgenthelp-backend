@@ -11,6 +11,7 @@ from logging.config import fileConfig
 import app.modules.bookings.model
 import app.modules.categories.model
 import app.modules.helpers.model
+import app.modules.messaging.model
 import app.modules.notifications.model
 import app.modules.payments.model
 import app.modules.users.model  # noqa: F401

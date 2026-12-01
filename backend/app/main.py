@@ -22,6 +22,7 @@ from app.modules.bookings.router import router as bookings_router
 from app.modules.categories.router import router as categories_router
 from app.modules.geo.router import router as geo_router
 from app.modules.helpers.router import router as helpers_router
+from app.modules.messaging.manager import get_connection_manager
 from app.modules.messaging.router import router as messaging_router
 from app.modules.notifications.router import router as notifications_router
 from app.modules.payments.router import router as payments_router
@@ -40,6 +41,7 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     logger.info("UrgentHelp_api_starting", environment=settings.ENVIRONMENT)
     await init_db()
     yield
+    await get_connection_manager().shutdown()
     await close_db()
     await close_redis()
     logger.info("UrgentHelp_api_shutdown")

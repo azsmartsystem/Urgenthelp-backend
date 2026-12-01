@@ -113,6 +113,10 @@ class Booking(UUIDPrimaryKeyMixin, TimestampMixin, Base):
         ForeignKey("users.id", ondelete="SET NULL"),
         nullable=True,
     )
+    completed_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True),
+        nullable=True,
+    )
 
     customer: Mapped["User"] = relationship(
         "User", foreign_keys=[customer_id], back_populates="bookings_as_customer"

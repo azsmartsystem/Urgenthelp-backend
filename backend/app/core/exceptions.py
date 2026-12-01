@@ -442,6 +442,44 @@ class GeocodingRateLimitError(UrgentHelpError):
     status_code: int = status.HTTP_429_TOO_MANY_REQUESTS
 
 
+# ─── Messaging ────────────────────────────────────────────────────────────────
+
+
+@dataclass
+class ConversationNotFoundError(UrgentHelpError):
+    code: str = "MESSAGING_CONVERSATION_NOT_FOUND"
+    detail: str = "Conversation or booking not found."
+    status_code: int = status.HTTP_404_NOT_FOUND
+
+
+@dataclass
+class ConversationUnavailableError(UrgentHelpError):
+    code: str = "MESSAGING_CONVERSATION_UNAVAILABLE"
+    detail: str = "Messaging is unavailable until a helper accepts the booking."
+    status_code: int = status.HTTP_409_CONFLICT
+
+
+@dataclass
+class ConversationReadOnlyError(UrgentHelpError):
+    code: str = "MESSAGING_CONVERSATION_READ_ONLY"
+    detail: str = "This conversation is read-only and no longer accepts new messages."
+    status_code: int = status.HTTP_403_FORBIDDEN
+
+
+@dataclass
+class InvalidWebSocketTicketError(UrgentHelpError):
+    code: str = "MESSAGING_INVALID_WS_TICKET"
+    detail: str = "WebSocket ticket is invalid or has expired."
+    status_code: int = status.HTTP_401_UNAUTHORIZED
+
+
+@dataclass
+class EmptyMessageError(UrgentHelpError):
+    code: str = "MESSAGING_EMPTY_MESSAGE"
+    detail: str = "Message content cannot be empty."
+    status_code: int = status.HTTP_422_UNPROCESSABLE_CONTENT
+
+
 # ─── Global Exception Handler Registration ────────────────────────────────────
 
 
