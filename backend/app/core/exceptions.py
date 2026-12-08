@@ -432,13 +432,20 @@ class TransactionalOptOutError(UrgentHelpError):
 class InvalidCoordinatesError(UrgentHelpError):
     code: str = "GEO_INVALID_COORDINATES"
     detail: str = "Coordinates (0.0, 0.0) are not allowed."
-    status_code: int = status.HTTP_422_UNPROCESSABLE_ENTITY
+    status_code: int = status.HTTP_422_UNPROCESSABLE_CONTENT
 
 
 @dataclass
 class GeocodingRateLimitError(UrgentHelpError):
     code: str = "GEO_RATE_LIMITED"
     detail: str = "Too many reverse-geocoding requests. Please try again later."
+    status_code: int = status.HTTP_429_TOO_MANY_REQUESTS
+
+
+@dataclass
+class RoutingRateLimitError(UrgentHelpError):
+    code: str = "GEO_ROUTE_RATE_LIMITED"
+    detail: str = "Too many routing requests. Please try again later."
     status_code: int = status.HTTP_429_TOO_MANY_REQUESTS
 
 

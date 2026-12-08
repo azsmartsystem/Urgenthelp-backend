@@ -53,6 +53,7 @@ class Settings(BaseSettings):
     ALLOWED_HOSTS: list[str] | str = ["*"]
 
     # ── Paystack ──────────────────────────────────────────────────────────────
+    PAYMENT_PROVIDER: Literal["mock", "paystack"] = "mock"
     PAYSTACK_SECRET_KEY: str
     PAYSTACK_PUBLIC_KEY: str
     PAYSTACK_BASE_URL: AnyHttpUrl = AnyHttpUrl("https://api.paystack.co")
@@ -77,6 +78,13 @@ class Settings(BaseSettings):
     GEOCODING_CACHE_TTL_SECONDS: int = Field(default=2_592_000, ge=60)
     GEOCODING_RATE_LIMIT_PER_MINUTE: int = Field(default=15, ge=1)
     GOOGLE_MAPS_API_KEY: str | None = None
+
+    # ── Routing (OSRM) ───────────────────────────────────────────────────────
+    ROUTING_PROVIDER: Literal["osrm", "mock"] = "osrm"
+    OSRM_BASE_URL: AnyHttpUrl = AnyHttpUrl("https://router.project-osrm.org")
+    ROUTING_TIMEOUT_SECONDS: float = Field(default=5.0, gt=0.1, le=30.0)
+    ROUTING_CACHE_TTL_SECONDS: int = Field(default=300, ge=5)
+    ROUTING_RATE_LIMIT_PER_MINUTE: int = Field(default=30, ge=1)
 
     # ── Email (transactional: password reset, verification, receipts) ─────────
     EMAIL_PROVIDER_API_KEY: str | None = None  # Resend / SendGrid / SES key
@@ -196,6 +204,17 @@ class Settings(BaseSettings):
         return self
 
     @model_validator(mode="after")
+    def validate_payment_settings(self) -> Self:
+        if self.PAYMENT_PROVIDER == "paystack":
+            key = self.PAYSTACK_SECRET_KEY.strip()
+            if not key or "CHANGE_ME" in key:
+                raise ValueError(
+                    "PAYSTACK_SECRET_KEY must be set to a real key when "
+                    "PAYMENT_PROVIDER is 'paystack'."
+                )
+        return self
+
+    @model_validator(mode="after")
     def validate_geocoding_settings(self) -> Self:
         if self.GEOCODING_PROVIDER == "google" and not self.GOOGLE_MAPS_API_KEY:
             raise ValueError("GOOGLE_MAPS_API_KEY must be set when GEOCODING_PROVIDER is 'google'.")
@@ -203,6 +222,22 @@ class Settings(BaseSettings):
             raise ValueError(
                 "GEOCODING_USER_AGENT must be non-empty when GEOCODING_PROVIDER is 'nominatim'."
             )
+        return self
+
+    @model_validator(mode="after")
+    def validate_routing_settings(self) -> Self:
+        if self.ENVIRONMENT in ("staging", "production"):
+            if self.ROUTING_PROVIDER == "mock":
+                raise ValueError(
+                    "ROUTING_PROVIDER cannot be 'mock' when ENVIRONMENT is 'staging' or "
+                    "'production'."
+                )
+            osrm_host = (self.OSRM_BASE_URL.host or "").rstrip(".").lower()
+            if osrm_host == "router.project-osrm.org":
+                raise ValueError(
+                    "OSRM_BASE_URL cannot point to the public demo server "
+                    "'router.project-osrm.org' when ENVIRONMENT is 'staging' or 'production'."
+                )
         return self
 
     @field_validator("CORS_ORIGINS", mode="before")
