@@ -27,6 +27,9 @@ from app.modules.messaging.router import router as messaging_router
 from app.modules.notifications.router import router as notifications_router
 from app.modules.payments.router import router as payments_router
 from app.modules.reviews.router import router as reviews_router
+from app.modules.tracking.manager import get_tracking_manager
+from app.modules.tracking.router import router as tracking_router
+from app.modules.tracking.router import ws_router as tracking_ws_router
 from app.modules.users.router import router as users_router
 from app.modules.wallet.router import router as wallet_router
 
@@ -42,6 +45,7 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     await init_db()
     yield
     await get_connection_manager().shutdown()
+    await get_tracking_manager().shutdown()
     await close_db()
     await close_redis()
     logger.info("UrgentHelp_api_shutdown")
@@ -102,6 +106,10 @@ def create_application() -> FastAPI:
     application.include_router(wallet_router, prefix=f"{api_prefix}/wallet", tags=["Wallet"])
     application.include_router(
         messaging_router, prefix=f"{api_prefix}/messages", tags=["Messaging"]
+    )
+    application.include_router(tracking_router, prefix=f"{api_prefix}/tracking", tags=["Tracking"])
+    application.include_router(
+        tracking_ws_router, prefix=f"{api_prefix}/ws/tracking", tags=["Tracking"]
     )
     application.include_router(reviews_router, prefix=f"{api_prefix}/reviews", tags=["Reviews"])
     application.include_router(

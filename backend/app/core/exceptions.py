@@ -487,6 +487,44 @@ class EmptyMessageError(UrgentHelpError):
     status_code: int = status.HTTP_422_UNPROCESSABLE_CONTENT
 
 
+# ─── Tracking ─────────────────────────────────────────────────────────────────
+
+
+@dataclass
+class TrackingNotFoundError(UrgentHelpError):
+    code: str = "TRACKING_NOT_FOUND"
+    detail: str = "Booking not found."
+    status_code: int = status.HTTP_404_NOT_FOUND
+
+
+@dataclass
+class TrackingUnavailableError(UrgentHelpError):
+    code: str = "TRACKING_UNAVAILABLE"
+    detail: str = "Live tracking is only available while the helper is en route."
+    status_code: int = status.HTTP_409_CONFLICT
+
+
+@dataclass
+class InvalidTrackingTicketError(UrgentHelpError):
+    code: str = "TRACKING_INVALID_WS_TICKET"
+    detail: str = "Tracking WebSocket ticket is invalid or has expired."
+    status_code: int = status.HTTP_401_UNAUTHORIZED
+
+
+@dataclass
+class TrackingRateLimitError(UrgentHelpError):
+    code: str = "TRACKING_RATE_LIMITED"
+    detail: str = "GPS updates are limited to at most 1 ping every 2 seconds."
+    status_code: int = status.HTTP_429_TOO_MANY_REQUESTS
+
+
+@dataclass
+class TrackingForbiddenFrameError(UrgentHelpError):
+    code: str = "TRACKING_FORBIDDEN_FRAME"
+    detail: str = "Only the assigned helper may publish GPS coordinates."
+    status_code: int = status.HTTP_403_FORBIDDEN
+
+
 # ─── Global Exception Handler Registration ────────────────────────────────────
 
 

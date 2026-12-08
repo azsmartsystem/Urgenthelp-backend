@@ -4,9 +4,11 @@ import uuid
 from datetime import datetime
 from typing import Annotated
 
+import redis.asyncio as aioredis
 from app.core.config import Settings, get_settings
 from app.core.exceptions import InvalidTokenError
 from app.core.security import TokenPayload, get_current_user
+from app.db.redis import get_redis
 from app.db.session import get_db
 from app.modules.bookings.schemas import (
     BookingResponse,
@@ -25,6 +27,8 @@ from app.modules.bookings.service import BookingService, ensure_utc
 from app.modules.notifications.push import get_push_provider
 from app.modules.payments.router import _get_service as _get_payment_service
 from app.modules.payments.service import PaymentService
+from app.modules.tracking.manager import TrackingManager, get_tracking_manager
+from app.modules.tracking.service import RedisTrackingLifecycleHook
 from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -35,12 +39,18 @@ def _get_service(
     db: Annotated[AsyncSession, Depends(get_db)],
     settings: Annotated[Settings, Depends(get_settings)],
     payment_service: Annotated[PaymentService, Depends(_get_payment_service)],
+    redis_client: Annotated[aioredis.Redis, Depends(get_redis)],
+    tracking_manager: Annotated[TrackingManager, Depends(get_tracking_manager)],
 ) -> BookingService:
     return BookingService(
         db=db,
         push_provider=get_push_provider(),
         conflict_buffer_minutes=settings.BOOKING_CONFLICT_BUFFER_MINUTES,
         payment_service=payment_service,
+        tracking_lifecycle=RedisTrackingLifecycleHook(
+            redis_client=redis_client,
+            manager=tracking_manager,
+        ),
     )
 
 

@@ -45,6 +45,7 @@ from app.modules.helpers.model import HelperCategory, HelperProfile
 from app.modules.notifications.push import PushProvider
 from app.modules.payments.model import Payment
 from app.modules.payments.service import PaymentService
+from app.modules.tracking.service import TrackingLifecycleHook
 from app.modules.users.model import User
 from sqlalchemy import ColumnElement, func, or_, select
 from sqlalchemy.exc import IntegrityError
@@ -107,11 +108,13 @@ class BookingService:
         push_provider: PushProvider,
         conflict_buffer_minutes: int = DEFAULT_CONFLICT_BUFFER_MINUTES,
         payment_service: PaymentService | None = None,
+        tracking_lifecycle: TrackingLifecycleHook | None = None,
     ) -> None:
         self._db = db
         self._push = push_provider
         self._conflict_buffer_minutes = conflict_buffer_minutes
         self._payment_service = payment_service
+        self._tracking_lifecycle = tracking_lifecycle
 
     # ─── Helpers ──────────────────────────────────────────────────────────────
 
@@ -849,6 +852,16 @@ class BookingService:
         booking.status = "in_progress"
         await self._db.commit()
         await self._db.refresh(booking)
+
+        if self._tracking_lifecycle is not None:
+            try:
+                await self._tracking_lifecycle.on_booking_left_en_route(booking.id)
+            except Exception as exc:
+                logger.warning(
+                    "booking_tracking_teardown_failed",
+                    booking_id=str(booking.id),
+                    error=str(exc),
+                )
 
         logger.info("booking_started", booking_id=str(booking.id), helper_id=str(helper_id))
         return self._to_booking_response(booking)
