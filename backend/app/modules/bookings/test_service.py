@@ -18,12 +18,14 @@ from app.core.exceptions import (
     InactiveUserError,
     NoAvailableHelpersError,
     PaymentRequiredError,
+    PriceOutOfRangeError,
 )
 from app.core.security import TokenPayload, get_current_user
 from app.main import app
 from app.modules.bookings.model import Booking, BookingOffer
 from app.modules.bookings.router import _get_service as _get_booking_service
 from app.modules.bookings.schemas import (
+    CounterOfferRequest,
     CreateBookingRequest,
     PaginatedBookingsResponse,
     RescheduleBookingRequest,
@@ -123,6 +125,7 @@ def _make_booking(
     scheduled_at: datetime | None = None,
     duration_hours: float = 1.0,
     created_at: datetime | None = None,
+    customer_offer_price: float | None = None,
 ) -> Booking:
     now = created_at or datetime.now(UTC)
     booking = Booking(
@@ -142,6 +145,7 @@ def _make_booking(
         min_price=6800.0,
         recommended_price=8000.0,
         max_price=9600.0,
+        customer_offer_price=customer_offer_price,
         agreed_price=None,
         created_at=now,
         updated_at=now,
@@ -158,6 +162,7 @@ def _make_offer(
     rank: int = 1,
     match_score: float = 0.85,
     status: str = "pending",
+    proposed_price: float | None = None,
 ) -> BookingOffer:
     return BookingOffer(
         id=uuid.uuid4(),
@@ -166,6 +171,7 @@ def _make_offer(
         match_score=match_score,
         rank=rank,
         status=status,
+        proposed_price=proposed_price,
         responded_at=None,
     )
 
@@ -308,15 +314,15 @@ async def test_create_booking_raises_for_missing_category() -> None:
 
 
 @pytest.mark.asyncio
-async def test_create_booking_forbids_helper_role() -> None:
-    helper = _make_user(role="helper")
-    db = AsyncMock()
-    db.execute = AsyncMock(return_value=_scalar_result(helper))
-    service = BookingService(db=db, push_provider=MockPushProvider())
+async def test_create_booking_allows_helper_role_and_forbids_admin() -> None:
+    admin = _make_user(role="admin")
+    db_admin = AsyncMock()
+    db_admin.execute = AsyncMock(return_value=_scalar_result(admin))
+    service_admin = BookingService(db=db_admin, push_provider=MockPushProvider())
 
     with pytest.raises(ForbiddenError):
-        await service.create_booking(
-            helper.id,
+        await service_admin.create_booking(
+            admin.id,
             CreateBookingRequest(
                 category_id=uuid.uuid4(),
                 address="14 Admiralty Way, Lekki Phase 1",
@@ -324,6 +330,34 @@ async def test_create_booking_forbids_helper_role() -> None:
                 longitude=3.4723,
             ),
         )
+
+    helper = _make_user(role="helper")
+    cat = _make_category(name="Plumbing", slug="plumbing", base_price_ngn=8000.0)
+    db_helper = AsyncMock()
+    db_helper.add = MagicMock()
+    db_helper.execute = AsyncMock(side_effect=[_scalar_result(helper), _scalar_result(cat)])
+
+    def _populate_timestamps(obj: object) -> None:
+        if isinstance(obj, Booking):
+            now = datetime.now(UTC)
+            obj.id = uuid.uuid4()
+            obj.created_at = now
+            obj.updated_at = now
+
+    db_helper.refresh = AsyncMock(side_effect=_populate_timestamps)
+    service_helper = BookingService(db=db_helper, push_provider=MockPushProvider())
+
+    res = await service_helper.create_booking(
+        helper.id,
+        CreateBookingRequest(
+            category_id=cat.id,
+            address="14 Admiralty Way, Lekki Phase 1",
+            latitude=6.4474,
+            longitude=3.4723,
+        ),
+    )
+    assert res.customer_id == helper.id
+    assert res.status == "requested"
 
 
 # ─── Matching Tests (Auto + Manual + Busy Exclusion) ─────────────────────────
@@ -1232,3 +1266,459 @@ async def test_suspended_helper_can_drain_assigned_booking_but_cannot_accept_off
         await BookingService(db=db_accept, push_provider=MockPushProvider()).accept_booking(
             offer_only_booking.id, suspended_helper.id
         )
+
+
+# ─── Dual-Role & Self-Booking Guard Tests ────────────────────────────────────
+
+
+@pytest.mark.asyncio
+async def test_dual_role_customer_with_helper_profile_can_accept_booking() -> None:
+    customer = _make_user(role="customer", full_name="Booker")
+    dual_helper = _make_user(role="customer", full_name="Dual Helper")
+    cat = _make_category()
+    dual_profile = _make_profile(dual_helper, categories=[cat])
+    booking = _make_booking(customer, cat, status="matched")
+    offer = _make_offer(booking, dual_helper.id, status="pending")
+    booking.offers = [offer]
+
+    db = AsyncMock()
+    db.execute = AsyncMock(
+        side_effect=[
+            _scalar_result(dual_helper),  # _get_user
+            _scalar_result(dual_profile.id),  # HelperProfile.id check
+            _scalar_result(booking),  # _get_booking
+            _scalar_result(dual_profile),  # HelperProfile lock + payout check
+            _scalars_all_result([]),  # _get_busy_helper_ids
+        ]
+    )
+    service = BookingService(db=db, push_provider=MockPushProvider())
+
+    res = await service.accept_booking(booking.id, dual_helper.id)
+    assert res.status == "accepted"
+    assert res.helper_id == dual_helper.id
+
+
+@pytest.mark.asyncio
+async def test_match_helpers_excludes_self_booking() -> None:
+    dual_user = _make_user(role="customer", latitude=6.4474, longitude=3.4723)
+    other_helper = _make_user(role="helper", latitude=6.4480, longitude=3.4725)
+    cat = _make_category()
+    booking = _make_booking(dual_user, cat, status="requested", matching_mode="manual")
+
+    own_profile = _make_profile(dual_user, categories=[cat])
+    other_profile = _make_profile(other_helper, categories=[cat])
+
+    db = AsyncMock()
+    db.execute = AsyncMock(
+        side_effect=[
+            _scalar_result(dual_user),
+            _scalar_result(booking),
+            _rows_all_result([(own_profile, dual_user), (other_profile, other_helper)]),
+            _scalars_all_result([]),
+        ]
+    )
+    service = BookingService(db=db, push_provider=MockPushProvider())
+
+    res = await service.match_helpers(booking.id, dual_user.id)
+    candidate_ids = [c.helper_id for c in res.candidates]
+    assert dual_user.id not in candidate_ids
+    assert other_helper.id in candidate_ids
+
+
+@pytest.mark.asyncio
+async def test_select_helper_rejects_self_booking() -> None:
+    dual_user = _make_user(role="customer")
+    cat = _make_category()
+    booking = _make_booking(dual_user, cat, status="requested", matching_mode="manual")
+
+    db = AsyncMock()
+    db.execute = AsyncMock(side_effect=[_scalar_result(dual_user), _scalar_result(booking)])
+    service = BookingService(db=db, push_provider=MockPushProvider())
+
+    with pytest.raises(ForbiddenError, match="cannot book yourself"):
+        await service.select_helper(booking.id, dual_user.id, dual_user.id)
+
+
+@pytest.mark.asyncio
+async def test_accept_booking_rejects_self_booking() -> None:
+    dual_user = _make_user(role="helper")
+    cat = _make_category()
+    booking = _make_booking(dual_user, cat, status="matched")
+    booking.offers = [_make_offer(booking, dual_user.id, status="pending")]
+
+    db = AsyncMock()
+    db.execute = AsyncMock(side_effect=[_scalar_result(dual_user), _scalar_result(booking)])
+    service = BookingService(db=db, push_provider=MockPushProvider())
+
+    with pytest.raises(ForbiddenError, match="cannot accept your own booking"):
+        await service.accept_booking(booking.id, dual_user.id)
+
+
+@pytest.mark.asyncio
+async def test_suspended_dual_role_helper_can_view_assigned_booking() -> None:
+    customer = _make_user(role="customer")
+    suspended_dual = _make_user(role="customer", is_active=False)
+    cat = _make_category()
+    assigned = _make_booking(customer, cat, status="in_progress", helper_id=suspended_dual.id)
+
+    db = AsyncMock()
+    db.execute = AsyncMock(side_effect=[_scalar_result(suspended_dual), _scalar_result(assigned)])
+    service = BookingService(db=db, push_provider=MockPushProvider())
+
+    detail = await service.get_booking(assigned.id, suspended_dual.id)
+    assert detail.id == assigned.id
+
+
+# ─── Price Haggling (InDrive-lite Model A, ±30%, 1 Round) Tests ──────────────
+
+
+@pytest.mark.asyncio
+async def test_create_booking_customer_offer_price_valid_and_out_of_bounds() -> None:
+    customer = _make_user(role="customer")
+    cat = _make_category(name="Plumbing", slug="plumbing", base_price_ngn=10000.0)
+    # Use a fixed non-peak UTC time (Tuesday 12:00 UTC) so recommended == 10000.0 deterministically
+    non_peak_future = (datetime.now(UTC) + timedelta(days=2)).replace(
+        hour=12, minute=0, second=0, microsecond=0
+    )
+    # Ensure weekday (Mon-Fri) so no weekend multiplier applies
+    while non_peak_future.weekday() >= 5:
+        non_peak_future += timedelta(days=1)
+
+    def _populate_timestamps(obj: object) -> None:
+        if isinstance(obj, Booking):
+            now = datetime.now(UTC)
+            obj.id = uuid.uuid4()
+            obj.created_at = now
+            obj.updated_at = now
+
+    # Valid at exact -30% lower bound (7000.0)
+    db_ok = AsyncMock()
+    db_ok.add = MagicMock()
+    db_ok.execute = AsyncMock(side_effect=[_scalar_result(customer), _scalar_result(cat)])
+    db_ok.refresh = AsyncMock(side_effect=_populate_timestamps)
+    svc_ok = BookingService(db=db_ok, push_provider=MockPushProvider())
+
+    res = await svc_ok.create_booking(
+        customer.id,
+        CreateBookingRequest(
+            category_id=cat.id,
+            address="14 Admiralty Way, Lekki Phase 1",
+            latitude=6.4474,
+            longitude=3.4723,
+            scheduled_at=non_peak_future,
+            customer_offer_price=7000.0,
+        ),
+    )
+    assert res.recommended_price == 10000.0
+    assert res.customer_offer_price == 7000.0
+
+    # Below -30% (6999.99) -> PriceOutOfRangeError (422)
+    db_low = AsyncMock()
+    db_low.execute = AsyncMock(side_effect=[_scalar_result(customer), _scalar_result(cat)])
+    with pytest.raises(PriceOutOfRangeError):
+        await BookingService(db=db_low, push_provider=MockPushProvider()).create_booking(
+            customer.id,
+            CreateBookingRequest(
+                category_id=cat.id,
+                address="14 Admiralty Way, Lekki Phase 1",
+                latitude=6.4474,
+                longitude=3.4723,
+                scheduled_at=non_peak_future,
+                customer_offer_price=6999.99,
+            ),
+        )
+
+    # Above +30% (13000.01) -> PriceOutOfRangeError (422)
+    db_high = AsyncMock()
+    db_high.execute = AsyncMock(side_effect=[_scalar_result(customer), _scalar_result(cat)])
+    with pytest.raises(PriceOutOfRangeError):
+        await BookingService(db=db_high, push_provider=MockPushProvider()).create_booking(
+            customer.id,
+            CreateBookingRequest(
+                category_id=cat.id,
+                address="14 Admiralty Way, Lekki Phase 1",
+                latitude=6.4474,
+                longitude=3.4723,
+                scheduled_at=non_peak_future,
+                customer_offer_price=13000.01,
+            ),
+        )
+
+
+@pytest.mark.asyncio
+async def test_accept_booking_locks_customer_offer_price_and_supersedes_countered() -> None:
+    customer = _make_user(role="customer")
+    h1 = _make_user(role="helper", full_name="Acceptor")
+    h2 = _make_user(role="helper", full_name="Counterer")
+    cat = _make_category()
+    booking = _make_booking(customer, cat, status="matched", customer_offer_price=7200.0)
+    o1 = _make_offer(booking, h1.id, rank=1, status="pending")
+    o2 = _make_offer(booking, h2.id, rank=2, status="countered", proposed_price=9200.0)
+    booking.offers = [o1, o2]
+
+    db = AsyncMock()
+    db.execute = AsyncMock(
+        side_effect=[
+            _scalar_result(h1),
+            _scalar_result(booking),
+            _scalar_result(_make_profile(h1)),
+            _scalars_all_result([]),
+        ]
+    )
+    res = await BookingService(db=db, push_provider=MockPushProvider()).accept_booking(
+        booking.id, h1.id
+    )
+
+    assert res.status == "accepted"
+    assert res.agreed_price == 7200.0
+    assert o1.proposed_price == 7200.0
+    assert o1.status == "accepted"
+    assert o2.status == "superseded"
+
+
+@pytest.mark.asyncio
+async def test_counter_offer_valid_notifies_customer_and_enforces_rules() -> None:
+    customer = _make_user(role="customer")
+    helper = _make_user(role="helper")
+    cat = _make_category()
+    booking = _make_booking(customer, cat, status="matched", customer_offer_price=7200.0)
+    offer = _make_offer(booking, helper.id, rank=1, status="pending")
+    booking.offers = [offer]
+
+    # 1. Happy path: 9600 is within ±30% of 8000 (5600..10400)
+    db = AsyncMock()
+    db.execute = AsyncMock(
+        side_effect=[
+            _scalar_result(helper),
+            _scalar_result(booking),
+            _scalar_result(_make_profile(helper)),
+        ]
+    )
+    push = MockPushProvider()
+    res = await BookingService(db=db, push_provider=push).counter_offer(
+        booking.id, helper.id, CounterOfferRequest(proposed_price=9600.0)
+    )
+    assert res.status == "matched"
+    assert offer.status == "countered"
+    assert offer.proposed_price == 9600.0
+    assert res.offers[0].status == "countered"
+    assert res.offers[0].proposed_price == 9600.0
+    assert len(push.sent_pushes) == 1
+    assert push.sent_pushes[0]["token"] == f"customer:{customer.id}"
+
+    # 2. Second counter-offer rejected (strictly 1 round) -> BookingStateError
+    db_second = AsyncMock()
+    db_second.execute = AsyncMock(side_effect=[_scalar_result(helper), _scalar_result(booking)])
+    with pytest.raises(BookingStateError, match="already submitted"):
+        await BookingService(db=db_second, push_provider=MockPushProvider()).counter_offer(
+            booking.id, helper.id, CounterOfferRequest(proposed_price=9000.0)
+        )
+
+    # 3. Out-of-bounds (> +30% of 8000 = 10400) -> PriceOutOfRangeError
+    booking_oob = _make_booking(customer, cat, status="matched")
+    booking_oob.offers = [_make_offer(booking_oob, helper.id, status="pending")]
+    db_oob = AsyncMock()
+    db_oob.execute = AsyncMock(
+        side_effect=[
+            _scalar_result(helper),
+            _scalar_result(booking_oob),
+            _scalar_result(_make_profile(helper)),
+        ]
+    )
+    with pytest.raises(PriceOutOfRangeError):
+        await BookingService(db=db_oob, push_provider=MockPushProvider()).counter_offer(
+            booking_oob.id, helper.id, CounterOfferRequest(proposed_price=10500.0)
+        )
+
+    # 4. Missing payout bank account -> HelperPayoutAccountRequiredError
+    db_bank = AsyncMock()
+    db_bank.execute = AsyncMock(
+        side_effect=[
+            _scalar_result(helper),
+            _scalar_result(booking_oob),
+            _scalar_result(_make_profile(helper, paystack_recipient_code=None)),
+        ]
+    )
+    with pytest.raises(HelperPayoutAccountRequiredError):
+        await BookingService(db=db_bank, push_provider=MockPushProvider()).counter_offer(
+            booking_oob.id, helper.id, CounterOfferRequest(proposed_price=9000.0)
+        )
+
+    # 5. Declined offer cannot counter -> BookingOfferNotFoundError
+    booking_declined = _make_booking(customer, cat, status="matched")
+    booking_declined.offers = [_make_offer(booking_declined, helper.id, status="declined")]
+    db_declined = AsyncMock()
+    db_declined.execute = AsyncMock(
+        side_effect=[_scalar_result(helper), _scalar_result(booking_declined)]
+    )
+    with pytest.raises(BookingOfferNotFoundError):
+        await BookingService(db=db_declined, push_provider=MockPushProvider()).counter_offer(
+            booking_declined.id, helper.id, CounterOfferRequest(proposed_price=9000.0)
+        )
+
+
+@pytest.mark.asyncio
+async def test_accept_counter_offer_locks_price_supersedes_others_and_rejects_busy() -> None:
+    customer = _make_user(role="customer")
+    h1 = _make_user(role="helper", full_name="Helper 1")
+    h2 = _make_user(role="helper", full_name="Helper 2")
+    h3 = _make_user(role="helper", full_name="Helper 3")
+    cat = _make_category()
+
+    booking = _make_booking(customer, cat, status="matched")
+    o1 = _make_offer(booking, h1.id, rank=1, status="countered", proposed_price=9500.0)
+    o2 = _make_offer(booking, h2.id, rank=2, status="pending")
+    o3 = _make_offer(booking, h3.id, rank=3, status="countered", proposed_price=10000.0)
+    booking.offers = [o1, o2, o3]
+
+    # Busy helper -> HelperBusyError
+    busy_booking = _make_booking(customer, cat, status="accepted", helper_id=h1.id)
+    db_busy = AsyncMock()
+    db_busy.execute = AsyncMock(
+        side_effect=[
+            _scalar_result(customer),
+            _scalar_result(booking),
+            _scalar_result(_make_profile(h1)),
+            _scalars_all_result([busy_booking]),
+        ]
+    )
+    with pytest.raises(HelperBusyError):
+        await BookingService(db=db_busy, push_provider=MockPushProvider()).accept_counter_offer(
+            booking.id, o1.id, customer.id
+        )
+
+    # Happy path
+    db = AsyncMock()
+    db.execute = AsyncMock(
+        side_effect=[
+            _scalar_result(customer),
+            _scalar_result(booking),
+            _scalar_result(_make_profile(h1)),
+            _scalars_all_result([]),
+        ]
+    )
+    push = MockPushProvider()
+    res = await BookingService(db=db, push_provider=push).accept_counter_offer(
+        booking.id, o1.id, customer.id
+    )
+    assert res.status == "accepted"
+    assert res.helper_id == h1.id
+    assert res.agreed_price == 9500.0
+    assert o1.status == "accepted"
+    assert o2.status == "superseded"
+    assert o3.status == "superseded"
+    assert len(push.sent_pushes) == 1
+    assert push.sent_pushes[0]["token"] == f"helper:{h1.id}"
+
+
+@pytest.mark.asyncio
+async def test_decline_counter_offer_reverts_when_last_active_and_cancel_expires_countered() -> (
+    None
+):
+    customer = _make_user(role="customer")
+    h1 = _make_user(role="helper")
+    h2 = _make_user(role="helper")
+    cat = _make_category()
+
+    booking = _make_booking(customer, cat, status="matched")
+    o1 = _make_offer(booking, h1.id, rank=1, status="countered", proposed_price=9500.0)
+    o2 = _make_offer(booking, h2.id, rank=2, status="pending")
+    booking.offers = [o1, o2]
+
+    # Decline o1 -> stays matched because o2 is still pending
+    db1 = AsyncMock()
+    db1.execute = AsyncMock(side_effect=[_scalar_result(customer), _scalar_result(booking)])
+    res1 = await BookingService(db=db1, push_provider=MockPushProvider()).decline_counter_offer(
+        booking.id, o1.id, customer.id
+    )
+    assert res1.status == "matched"
+    assert o1.status == "declined"
+
+    # Now make o2 countered and decline it -> reverts to requested
+    o2.status = "countered"
+    o2.proposed_price = 9800.0
+    db2 = AsyncMock()
+    db2.execute = AsyncMock(side_effect=[_scalar_result(customer), _scalar_result(booking)])
+    res2 = await BookingService(db=db2, push_provider=MockPushProvider()).decline_counter_offer(
+        booking.id, o2.id, customer.id
+    )
+    assert res2.status == "requested"
+    assert o2.status == "declined"
+
+    # Helper declining pending offer does NOT revert booking if another offer is countered
+    booking_mixed = _make_booking(customer, cat, status="matched")
+    om1 = _make_offer(booking_mixed, h1.id, rank=1, status="pending")
+    om2 = _make_offer(booking_mixed, h2.id, rank=2, status="countered", proposed_price=9000.0)
+    booking_mixed.offers = [om1, om2]
+    db_mixed = AsyncMock()
+    db_mixed.execute = AsyncMock(side_effect=[_scalar_result(h1), _scalar_result(booking_mixed)])
+    res_mixed = await BookingService(db=db_mixed, push_provider=MockPushProvider()).decline_booking(
+        booking_mixed.id, h1.id
+    )
+    assert res_mixed.status == "matched"
+    assert om1.status == "declined"
+
+    # Cancelling booking expires countered offers too
+    db_cancel = AsyncMock()
+    db_cancel.execute = AsyncMock(
+        side_effect=[_scalar_result(customer), _scalar_result(booking_mixed)]
+    )
+    res_cancel = await BookingService(
+        db=db_cancel, push_provider=MockPushProvider()
+    ).cancel_booking(booking_mixed.id, customer.id, reason="Changed plans")
+    assert res_cancel.status == "cancelled"
+    assert om2.status == "expired"
+
+
+def test_haggling_router_endpoints_dispatch_to_service() -> None:
+    customer = _make_user(role="customer")
+    helper = _make_user(role="helper")
+    cat = _make_category()
+    booking = _make_booking(customer, cat, status="matched")
+    offer = _make_offer(booking, helper.id, status="countered", proposed_price=9200.0)
+    booking.offers = [offer]
+    fake_response = BookingService._to_booking_response(booking)
+
+    mock_svc = AsyncMock(spec=BookingService)
+    mock_svc.counter_offer = AsyncMock(return_value=fake_response)
+    mock_svc.accept_counter_offer = AsyncMock(return_value=fake_response)
+    mock_svc.decline_counter_offer = AsyncMock(return_value=fake_response)
+
+    now = datetime.now(UTC)
+    app.dependency_overrides[_get_booking_service] = lambda: mock_svc
+    app.dependency_overrides[get_current_user] = lambda: TokenPayload(
+        sub=str(helper.id),
+        role="helper",
+        type="access",
+        iat=now,
+        exp=now + timedelta(minutes=30),
+    )
+    try:
+        client = TestClient(app)
+        r1 = client.post(
+            f"/api/v1/bookings/{booking.id}/counter-offer",
+            json={"proposed_price": 9200.0},
+        )
+        assert r1.status_code == 200
+        mock_svc.counter_offer.assert_awaited_once()
+
+        app.dependency_overrides[get_current_user] = lambda: TokenPayload(
+            sub=str(customer.id),
+            role="customer",
+            type="access",
+            iat=now,
+            exp=now + timedelta(minutes=30),
+        )
+        r2 = client.post(f"/api/v1/bookings/{booking.id}/offers/{offer.id}/accept")
+        assert r2.status_code == 200
+        mock_svc.accept_counter_offer.assert_awaited_once_with(
+            booking_id=booking.id, offer_id=offer.id, customer_id=customer.id
+        )
+
+        r3 = client.post(f"/api/v1/bookings/{booking.id}/offers/{offer.id}/decline")
+        assert r3.status_code == 200
+        mock_svc.decline_counter_offer.assert_awaited_once_with(
+            booking_id=booking.id, offer_id=offer.id, customer_id=customer.id
+        )
+    finally:
+        app.dependency_overrides.clear()

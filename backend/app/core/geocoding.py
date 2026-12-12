@@ -24,6 +24,8 @@ _NOMINATIM_AREA_KEYS: tuple[str, ...] = (
     "suburb",
     "quarter",
     "city_district",
+    "locality",
+    "residential",
     "hamlet",
     "village",
 )
@@ -31,8 +33,10 @@ _NOMINATIM_CITY_KEYS: tuple[str, ...] = (
     "city",
     "town",
     "municipality",
+    "state_district",
     "county",
     "state",
+    "region",
 )
 
 _GOOGLE_AREA_TYPES: tuple[str, ...] = (
@@ -110,7 +114,7 @@ class NominatimGeocodingProvider:
     def __init__(
         self,
         *,
-        timeout_seconds: float = 3.0,
+        timeout_seconds: float = 6.0,
         user_agent: str = "UrgentHelp/0.1 (support@urgenthelp.com)",
         base_url: str = "https://nominatim.openstreetmap.org/reverse",
         http_client: httpx.AsyncClient | None = None,
@@ -174,13 +178,23 @@ class NominatimGeocodingProvider:
         if not isinstance(raw, dict):
             return None
         address_obj = raw.get("address")
-        if not isinstance(address_obj, dict):
-            return None
+        if isinstance(address_obj, dict):
+            road = _first_non_empty_str(address_obj, _NOMINATIM_ROAD_KEYS)
+            area = _first_non_empty_str(address_obj, _NOMINATIM_AREA_KEYS)
+            city = _first_non_empty_str(address_obj, _NOMINATIM_CITY_KEYS)
+            structured = format_address_parts([road, area, city], max_parts=3)
+            if structured is not None:
+                return structured
 
-        road = _first_non_empty_str(address_obj, _NOMINATIM_ROAD_KEYS)
-        area = _first_non_empty_str(address_obj, _NOMINATIM_AREA_KEYS)
-        city = _first_non_empty_str(address_obj, _NOMINATIM_CITY_KEYS)
-        return format_address_parts([road, area, city], max_parts=3)
+        display_name = raw.get("display_name")
+        if isinstance(display_name, str) and display_name.strip():
+            raw_parts: list[str | None] = [
+                part.strip()
+                for part in display_name.split(",")
+                if part.strip() and not part.strip().isdigit()
+            ]
+            return format_address_parts(raw_parts, max_parts=3)
+        return None
 
 
 class GoogleMapsGeocodingProvider:
@@ -190,7 +204,7 @@ class GoogleMapsGeocodingProvider:
         self,
         *,
         api_key: str,
-        timeout_seconds: float = 3.0,
+        timeout_seconds: float = 6.0,
         base_url: str = "https://maps.googleapis.com/maps/api/geocode/json",
         http_client: httpx.AsyncClient | None = None,
     ) -> None:

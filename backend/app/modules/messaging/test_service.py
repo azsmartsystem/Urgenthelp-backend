@@ -1220,3 +1220,34 @@ async def test_connection_manager_presence_pruning_cleanup_and_shutdown() -> Non
     await mgr.disconnect(booking_id, user_id, c2, redis_client=redis)
     await mgr.shutdown()
     await redis.aclose()
+
+
+@pytest.mark.asyncio
+async def test_dual_role_counterparty_role_derived_from_booking() -> None:
+    redis = fakeredis.aioredis.FakeRedis(decode_responses=True)
+    # A helper-role user books a customer-role user who has a HelperProfile
+    booker = _make_user(role="helper", phone="2348011111111")
+    assigned_helper = _make_user(role="customer", phone="2348022222222")
+    category = _make_category()
+    booking = _make_booking(booker, assigned_helper, category, status="accepted")
+
+    db = _make_nested_db()
+    db.get.side_effect = lambda model, uid: {
+        booker.id: booker,
+        assigned_helper.id: assigned_helper,
+    }.get(uid)
+    db.execute.side_effect = [
+        _scalar_result(booking),
+        _scalar_result(None),
+    ]
+
+    svc = _make_service(db, redis)
+    history = await svc.get_history(booking.id, booker.id)
+    assert history.counterparty is not None
+    assert history.counterparty.id == assigned_helper.id
+    assert history.counterparty.role == "helper"
+
+    roles_by_id = {p.id: p.role for p in history.participants}
+    assert roles_by_id[booker.id] == "customer"
+    assert roles_by_id[assigned_helper.id] == "helper"
+    await redis.aclose()

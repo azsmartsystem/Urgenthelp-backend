@@ -18,6 +18,7 @@ from app.core.exceptions import (
     InactiveUserError,
     NoAvailableHelpersError,
     PaymentRequiredError,
+    PriceOutOfRangeError,
     UserNotFoundError,
 )
 from app.core.geo import bounding_box, haversine_km
@@ -30,6 +31,7 @@ from app.modules.bookings.schemas import (
     BookingSortBy,
     BookingStatus,
     BookingUrgency,
+    CounterOfferRequest,
     CreateBookingRequest,
     CreateBookingResponse,
     MatchBookingResponse,
@@ -128,7 +130,29 @@ class BookingService:
         user = result.scalar_one_or_none()
         if user is None:
             raise UserNotFoundError(context={"user_id": str(user_id)})
-        if required_role is not None and user.role != required_role:
+        if required_role == "customer":
+            if user.role == "admin":
+                raise ForbiddenError(
+                    detail="Only customer accounts can perform this action.",
+                    context={"user_id": str(user_id), "role": user.role},
+                )
+        elif required_role == "helper":
+            if user.role == "admin":
+                raise ForbiddenError(
+                    detail="Only helper accounts can perform this action.",
+                    context={"user_id": str(user_id), "role": user.role},
+                )
+            if user.role != "helper":
+                profile_res = await self._db.execute(
+                    select(HelperProfile.id).where(HelperProfile.user_id == user.id)
+                )
+                profile_id: object = profile_res.scalar_one_or_none()
+                if not isinstance(profile_id, uuid.UUID):
+                    raise ForbiddenError(
+                        detail="Only helper accounts can perform this action.",
+                        context={"user_id": str(user_id), "role": user.role},
+                    )
+        elif required_role is not None and user.role != required_role:
             raise ForbiddenError(
                 detail=f"Only {required_role} accounts can perform this action.",
                 context={"user_id": str(user_id), "role": user.role},
@@ -217,6 +241,7 @@ class BookingService:
             match_score=round(offer.match_score, 4),
             rank=offer.rank,
             status=cast(OfferStatus, offer.status),
+            proposed_price=offer.proposed_price,
             responded_at=offer.responded_at,
         )
 
@@ -247,6 +272,7 @@ class BookingService:
             min_price=booking.min_price,
             recommended_price=booking.recommended_price,
             max_price=booking.max_price,
+            customer_offer_price=booking.customer_offer_price,
             agreed_price=booking.agreed_price,
             cancellation_reason=booking.cancellation_reason,
             cancelled_by=booking.cancelled_by,
@@ -299,6 +325,79 @@ class BookingService:
                 error=str(exc),
             )
 
+    async def _notify_customer_counter_offer(
+        self,
+        booking: Booking,
+        helper_id: uuid.UUID,
+        proposed_price: float,
+    ) -> None:
+        category_label = booking.category.name
+        try:
+            await self._push.send_push(
+                token=f"customer:{booking.customer_id}",
+                title="New Price Counter-Offer",
+                body=(
+                    f"A helper proposed NGN {proposed_price:,.0f} for your "
+                    f"{category_label} request."
+                ),
+                data={
+                    "event": "booking.counter_offer",
+                    "booking_id": str(booking.id),
+                    "helper_id": str(helper_id),
+                    "proposed_price": str(proposed_price),
+                },
+            )
+        except Exception as exc:
+            logger.warning(
+                "booking_counter_offer_push_failed",
+                booking_id=str(booking.id),
+                customer_id=str(booking.customer_id),
+                error=str(exc),
+            )
+
+    async def _notify_helper_counter_offer_accepted(
+        self,
+        booking: Booking,
+        helper_id: uuid.UUID,
+        agreed_price: float,
+    ) -> None:
+        category_label = booking.category.name
+        try:
+            await self._push.send_push(
+                token=f"helper:{helper_id}",
+                title="Counter-Offer Accepted",
+                body=(
+                    f"Customer accepted your NGN {agreed_price:,.0f} offer for the "
+                    f"{category_label} job near {booking.address}."
+                ),
+                data={
+                    "event": "booking.counter_offer_accepted",
+                    "booking_id": str(booking.id),
+                    "agreed_price": str(agreed_price),
+                },
+            )
+        except Exception as exc:
+            logger.warning(
+                "booking_counter_offer_accepted_push_failed",
+                booking_id=str(booking.id),
+                helper_id=str(helper_id),
+                error=str(exc),
+            )
+
+    @staticmethod
+    def _assert_price_within_bounds(price: float, recommended_price: float) -> None:
+        lower = round(recommended_price * 0.70, 2)
+        upper = round(recommended_price * 1.30, 2)
+        if not (lower <= price <= upper):
+            raise PriceOutOfRangeError(
+                context={
+                    "proposed_price": price,
+                    "recommended_price": recommended_price,
+                    "min_allowed": lower,
+                    "max_allowed": upper,
+                }
+            )
+
     @staticmethod
     def _assert_transition(booking: Booking, target_status: str) -> None:
         if not booking.can_transition_to(target_status):
@@ -342,6 +441,9 @@ class BookingService:
             )
         )
 
+        if payload.customer_offer_price is not None:
+            self._assert_price_within_bounds(payload.customer_offer_price, price.recommended)
+
         booking = Booking(
             customer_id=customer_id,
             category_id=category.id,
@@ -357,6 +459,7 @@ class BookingService:
             min_price=price.minimum,
             recommended_price=price.recommended,
             max_price=price.maximum,
+            customer_offer_price=payload.customer_offer_price,
         )
         booking.category = category
         booking.offers = []
@@ -421,7 +524,8 @@ class BookingService:
             .join(HelperCategory, HelperCategory.helper_profile_id == HelperProfile.id)
             .options(selectinload(HelperProfile.categories))
             .where(
-                User.role == "helper",
+                User.role != "admin",
+                User.id != booking.customer_id,
                 User.is_active.is_(True),
                 User.latitude.is_not(None),
                 User.longitude.is_not(None),
@@ -451,6 +555,8 @@ class BookingService:
         busy_candidates: list[MatchCandidateSchema] = []
 
         for profile, user in rows:
+            if user.id == booking.customer_id:
+                continue
             if user.latitude is None or user.longitude is None:
                 continue
             if user.id in declined_ids:
@@ -550,6 +656,7 @@ class BookingService:
                 existing.match_score = ranked_item.score
                 existing.rank = idx
                 existing.status = "pending"
+                existing.proposed_price = None
                 existing.responded_at = None
                 created_or_updated.append(existing)
             else:
@@ -603,6 +710,11 @@ class BookingService:
                 detail="Only the booking owner can select a helper.",
                 context={"booking_id": str(booking_id), "user_id": str(customer_id)},
             )
+        if helper_id == customer_id:
+            raise ForbiddenError(
+                detail="You cannot book yourself as a helper.",
+                context={"booking_id": str(booking_id), "user_id": str(customer_id)},
+            )
         self._assert_transition(booking, "matched")
 
         stmt = (
@@ -612,7 +724,7 @@ class BookingService:
             .options(selectinload(HelperProfile.categories))
             .where(
                 User.id == helper_id,
-                User.role == "helper",
+                User.role != "admin",
                 User.is_active.is_(True),
                 HelperProfile.is_available.is_(True),
                 HelperCategory.category_id == booking.category_id,
@@ -670,6 +782,7 @@ class BookingService:
             existing.match_score = match_score
             existing.rank = 1
             existing.status = "pending"
+            existing.proposed_price = None
             existing.responded_at = None
         else:
             offer = BookingOffer(
@@ -707,6 +820,12 @@ class BookingService:
         await self._get_active_user(helper_id, required_role="helper")
         booking = await self._get_booking(booking_id, for_update=True)
 
+        if booking.customer_id == helper_id:
+            raise ForbiddenError(
+                detail="You cannot accept your own booking.",
+                context={"booking_id": str(booking_id), "helper_id": str(helper_id)},
+            )
+
         if booking.status == "accepted":
             raise BookingAlreadyAcceptedError(context={"booking_id": str(booking_id)})
         self._assert_transition(booking, "accepted")
@@ -735,12 +854,17 @@ class BookingService:
         booking.status = "accepted"
         booking.helper_id = helper_id
         if booking.agreed_price is None:
-            booking.agreed_price = booking.recommended_price
+            booking.agreed_price = (
+                booking.customer_offer_price
+                if booking.customer_offer_price is not None
+                else booking.recommended_price
+            )
 
         offer.status = "accepted"
+        offer.proposed_price = booking.agreed_price
         offer.responded_at = now
         for other in booking.offers:
-            if other.helper_id != helper_id and other.status == "pending":
+            if other.helper_id != helper_id and other.status in ("pending", "countered"):
                 other.status = "superseded"
                 other.responded_at = now
 
@@ -760,6 +884,221 @@ class BookingService:
         )
         return self._to_booking_response(booking)
 
+    async def counter_offer(
+        self,
+        booking_id: uuid.UUID,
+        helper_id: uuid.UUID,
+        payload: CounterOfferRequest,
+    ) -> BookingResponse:
+        """Submit a 1-round helper counter-offer within ±30% of recommended_price."""
+        await self._get_active_user(helper_id, required_role="helper")
+        booking = await self._get_booking(booking_id, for_update=True)
+
+        if booking.customer_id == helper_id:
+            raise ForbiddenError(
+                detail="You cannot counter-offer on your own booking.",
+                context={"booking_id": str(booking_id), "helper_id": str(helper_id)},
+            )
+
+        if booking.status != "matched":
+            raise BookingStateError(
+                detail=(
+                    "Counter-offers can only be submitted while booking is 'matched' "
+                    f"(current: '{booking.status}')."
+                ),
+                context={"booking_id": str(booking_id), "current": booking.status},
+            )
+
+        target_offer = next(
+            (o for o in booking.offers if o.helper_id == helper_id and o.status == "pending"),
+            None,
+        )
+        if target_offer is None:
+            existing_offer = next((o for o in booking.offers if o.helper_id == helper_id), None)
+            if existing_offer is not None and existing_offer.status == "countered":
+                raise BookingStateError(
+                    detail="You have already submitted a counter-offer for this booking.",
+                    context={"booking_id": str(booking_id), "helper_id": str(helper_id)},
+                )
+            raise BookingOfferNotFoundError(
+                context={"booking_id": str(booking_id), "helper_id": str(helper_id)}
+            )
+
+        # Enforce the same verified payout bank account gate as accept_booking.
+        profile_res = await self._db.execute(
+            select(HelperProfile).where(HelperProfile.user_id == helper_id).with_for_update()
+        )
+        profile = profile_res.scalar_one_or_none()
+        if profile is None or not profile.paystack_recipient_code:
+            raise HelperPayoutAccountRequiredError(context={"helper_id": str(helper_id)})
+
+        if booking.recommended_price is None:
+            raise BookingStateError(
+                detail="Cannot submit a counter-offer without a recommended price.",
+                context={"booking_id": str(booking_id)},
+            )
+        self._assert_price_within_bounds(payload.proposed_price, booking.recommended_price)
+
+        target_offer.status = "countered"
+        target_offer.proposed_price = payload.proposed_price
+        target_offer.responded_at = datetime.now(UTC)
+
+        await self._db.commit()
+        await self._db.refresh(booking)
+
+        await self._notify_customer_counter_offer(booking, helper_id, payload.proposed_price)
+
+        logger.info(
+            "booking_counter_offer_submitted",
+            booking_id=str(booking.id),
+            helper_id=str(helper_id),
+            offer_id=str(target_offer.id),
+            proposed_price=payload.proposed_price,
+        )
+        return self._to_booking_response(booking)
+
+    async def accept_counter_offer(
+        self,
+        booking_id: uuid.UUID,
+        offer_id: uuid.UUID,
+        customer_id: uuid.UUID,
+    ) -> BookingResponse:
+        """Accept a helper's counter-offer, locking agreed_price and superseding other offers."""
+        await self._get_active_user(customer_id, required_role="customer")
+        booking = await self._get_booking(booking_id, for_update=True)
+
+        if booking.customer_id != customer_id:
+            raise ForbiddenError(
+                detail="Only the booking owner can accept a counter-offer.",
+                context={"booking_id": str(booking_id), "user_id": str(customer_id)},
+            )
+        if booking.status != "matched":
+            raise BookingStateError(
+                detail=(
+                    "Counter-offers can only be accepted while booking is 'matched' "
+                    f"(current: '{booking.status}')."
+                ),
+                context={"booking_id": str(booking_id), "current": booking.status},
+            )
+
+        offer = next((o for o in booking.offers if o.id == offer_id), None)
+        if offer is None:
+            raise BookingOfferNotFoundError(
+                detail="Booking offer not found.",
+                context={"booking_id": str(booking_id), "offer_id": str(offer_id)},
+            )
+        if offer.status != "countered" or offer.proposed_price is None:
+            raise BookingStateError(
+                detail="Only countered offers with a proposed price can be accepted.",
+                context={
+                    "booking_id": str(booking_id),
+                    "offer_id": str(offer_id),
+                    "offer_status": offer.status,
+                },
+            )
+
+        # Serialize concurrent accepts for the helper and verify no overlapping active booking.
+        profile_res = await self._db.execute(
+            select(HelperProfile).where(HelperProfile.user_id == offer.helper_id).with_for_update()
+        )
+        _ = profile_res.scalar_one_or_none()
+        busy_ids = await self._get_busy_helper_ids([offer.helper_id], target_booking=booking)
+        if offer.helper_id in busy_ids:
+            raise HelperBusyError(context={"helper_id": str(offer.helper_id)})
+
+        now = datetime.now(UTC)
+        agreed_price = offer.proposed_price
+        booking.helper_id = offer.helper_id
+        booking.status = "accepted"
+        booking.agreed_price = agreed_price
+
+        offer.status = "accepted"
+        offer.responded_at = now
+        for other in booking.offers:
+            if other.id != offer.id and other.status in ("pending", "countered"):
+                other.status = "superseded"
+                other.responded_at = now
+
+        try:
+            await self._db.commit()
+        except IntegrityError as exc:
+            await self._db.rollback()
+            raise HelperBusyError(
+                context={"helper_id": str(offer.helper_id), "booking_id": str(booking_id)}
+            ) from exc
+
+        await self._db.refresh(booking)
+        await self._notify_helper_counter_offer_accepted(booking, offer.helper_id, agreed_price)
+
+        logger.info(
+            "booking_counter_offer_accepted",
+            booking_id=str(booking.id),
+            offer_id=str(offer.id),
+            helper_id=str(offer.helper_id),
+            agreed_price=agreed_price,
+        )
+        return self._to_booking_response(booking)
+
+    async def decline_counter_offer(
+        self,
+        booking_id: uuid.UUID,
+        offer_id: uuid.UUID,
+        customer_id: uuid.UUID,
+    ) -> BookingResponse:
+        """Decline a helper's counter-offer; reverts to requested if no active offers remain."""
+        await self._get_active_user(customer_id, required_role="customer")
+        booking = await self._get_booking(booking_id, for_update=True)
+
+        if booking.customer_id != customer_id:
+            raise ForbiddenError(
+                detail="Only the booking owner can decline a counter-offer.",
+                context={"booking_id": str(booking_id), "user_id": str(customer_id)},
+            )
+        if booking.status != "matched":
+            raise BookingStateError(
+                detail=(
+                    "Counter-offers can only be declined while booking is 'matched' "
+                    f"(current: '{booking.status}')."
+                ),
+                context={"booking_id": str(booking_id), "current": booking.status},
+            )
+
+        offer = next((o for o in booking.offers if o.id == offer_id), None)
+        if offer is None:
+            raise BookingOfferNotFoundError(
+                detail="Booking offer not found.",
+                context={"booking_id": str(booking_id), "offer_id": str(offer_id)},
+            )
+        if offer.status != "countered":
+            raise BookingStateError(
+                detail="Only countered offers can be declined by the customer.",
+                context={
+                    "booking_id": str(booking_id),
+                    "offer_id": str(offer_id),
+                    "offer_status": offer.status,
+                },
+            )
+
+        offer.status = "declined"
+        offer.responded_at = datetime.now(UTC)
+
+        has_remaining_active = any(o.status in ("pending", "countered") for o in booking.offers)
+        if not has_remaining_active:
+            self._assert_transition(booking, "requested")
+            booking.status = "requested"
+
+        await self._db.commit()
+        await self._db.refresh(booking)
+
+        logger.info(
+            "booking_counter_offer_declined",
+            booking_id=str(booking.id),
+            offer_id=str(offer.id),
+            helper_id=str(offer.helper_id),
+            reverted_to_requested=not has_remaining_active,
+        )
+        return self._to_booking_response(booking)
+
     async def decline_booking(
         self,
         booking_id: uuid.UUID,
@@ -768,6 +1107,12 @@ class BookingService:
         """Decline a pending offer; reverts matched -> requested when no pending offers remain."""
         await self._get_active_user(helper_id, required_role="helper")
         booking = await self._get_booking(booking_id, for_update=True)
+
+        if booking.customer_id == helper_id:
+            raise ForbiddenError(
+                detail="You cannot accept your own booking.",
+                context={"booking_id": str(booking_id), "helper_id": str(helper_id)},
+            )
 
         if booking.status != "matched":
             raise BookingStateError(
@@ -790,8 +1135,8 @@ class BookingService:
         offer.status = "declined"
         offer.responded_at = datetime.now(UTC)
 
-        has_remaining_pending = any(o.status == "pending" for o in booking.offers)
-        if not has_remaining_pending:
+        has_remaining_active = any(o.status in ("pending", "countered") for o in booking.offers)
+        if not has_remaining_active:
             self._assert_transition(booking, "requested")
             booking.status = "requested"
 
@@ -802,7 +1147,7 @@ class BookingService:
             "booking_offer_declined",
             booking_id=str(booking.id),
             helper_id=str(helper_id),
-            reverted_to_requested=not has_remaining_pending,
+            reverted_to_requested=not has_remaining_active,
         )
         return self._to_booking_response(booking)
 
@@ -929,7 +1274,7 @@ class BookingService:
         booking.cancellation_reason = reason
         booking.cancelled_by = actor_id
         for offer in booking.offers:
-            if offer.status == "pending":
+            if offer.status in ("pending", "countered"):
                 offer.status = "expired"
                 offer.responded_at = now
 
@@ -1022,7 +1367,7 @@ class BookingService:
         actor = await self._get_user(actor_id)
         booking = await self._get_booking(booking_id)
 
-        if not actor.is_active and not (actor.role == "helper" and actor_id == booking.helper_id):
+        if not actor.is_active and actor_id != booking.helper_id:
             raise InactiveUserError(context={"user_id": str(actor_id)})
 
         offered_helper_ids = {o.helper_id for o in booking.offers}
@@ -1126,7 +1471,7 @@ class BookingService:
             select(BookingOffer.booking_id)
             .where(
                 BookingOffer.helper_id == helper_id,
-                BookingOffer.status == "pending",
+                BookingOffer.status.in_(("pending", "countered")),
             )
             .scalar_subquery()
         )

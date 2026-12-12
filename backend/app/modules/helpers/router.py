@@ -61,6 +61,15 @@ def _parse_user_id(current_user: TokenPayload) -> uuid.UUID:
         raise InvalidTokenError(detail="Token subject is not a valid UUID.") from exc
 
 
+@router.post("/become", response_model=HelperProfileResponse, status_code=200)
+async def become_helper(
+    current_user: Annotated[TokenPayload, Depends(get_current_user)],
+    service: Annotated[HelperService, Depends(_get_service)],
+) -> HelperProfileResponse:
+    """Activate helper capability for the authenticated active non-admin user."""
+    return await service.become_helper(user_id=_parse_user_id(current_user))
+
+
 @router.get("/me", response_model=HelperProfileResponse, status_code=200)
 async def get_my_helper_profile(
     current_user: Annotated[TokenPayload, Depends(get_current_user)],

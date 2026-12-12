@@ -55,12 +55,39 @@ class HelperService:
             raise UserNotFoundError(context={"user_id": str(user_id)})
         if not user.is_active:
             raise InactiveUserError(context={"user_id": str(user_id)})
-        if user.role != "helper":
+        if user.role == "admin":
             raise ForbiddenError(
                 detail="Only helper accounts can access helper profile endpoints.",
                 context={"user_id": str(user_id), "role": user.role},
             )
+        if user.role != "helper":
+            profile_res = await self._db.execute(
+                select(HelperProfile.id).where(HelperProfile.user_id == user.id)
+            )
+            profile_id: object = profile_res.scalar_one_or_none()
+            if not isinstance(profile_id, uuid.UUID):
+                raise ForbiddenError(
+                    detail="Only helper accounts can access helper profile endpoints.",
+                    context={"user_id": str(user_id), "role": user.role},
+                )
         return user
+
+    async def become_helper(self, user_id: uuid.UUID) -> HelperProfileResponse:
+        """Idempotently activate helper capability for any active non-admin user."""
+        result = await self._db.execute(select(User).where(User.id == user_id))
+        user = result.scalar_one_or_none()
+        if user is None:
+            raise UserNotFoundError(context={"user_id": str(user_id)})
+        if not user.is_active:
+            raise InactiveUserError(context={"user_id": str(user_id)})
+        if user.role == "admin":
+            raise ForbiddenError(
+                detail="Admin accounts cannot become helpers.",
+                context={"user_id": str(user_id), "role": user.role},
+            )
+        profile = await self._get_or_create_profile(user)
+        logger.info("helper_profile_activated", user_id=str(user_id), profile_id=str(profile.id))
+        return self._to_profile_response(user, profile)
 
     async def _get_or_create_profile(self, user: User) -> HelperProfile:
         result = await self._db.execute(
@@ -198,7 +225,7 @@ class HelperService:
             .join(User, HelperProfile.user_id == User.id)
             .options(selectinload(HelperProfile.categories))
             .where(
-                User.role == "helper",
+                User.role != "admin",
                 User.is_active.is_(True),
                 User.latitude.is_not(None),
                 User.longitude.is_not(None),

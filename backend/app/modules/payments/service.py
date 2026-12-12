@@ -84,7 +84,29 @@ class PaymentService:
             raise UserNotFoundError(context={"user_id": str(user_id)})
         if not user.is_active:
             raise InactiveUserError(context={"user_id": str(user_id)})
-        if required_role is not None and user.role != required_role:
+        if required_role == "customer":
+            if user.role == "admin":
+                raise ForbiddenError(
+                    detail="Only customer accounts can perform this action.",
+                    context={"user_id": str(user_id), "role": user.role},
+                )
+        elif required_role == "helper":
+            if user.role == "admin":
+                raise ForbiddenError(
+                    detail="Only helper accounts can perform this action.",
+                    context={"user_id": str(user_id), "role": user.role},
+                )
+            if user.role != "helper":
+                profile_res = await self._db.execute(
+                    select(HelperProfile.id).where(HelperProfile.user_id == user.id)
+                )
+                profile_id: object = profile_res.scalar_one_or_none()
+                if not isinstance(profile_id, uuid.UUID):
+                    raise ForbiddenError(
+                        detail="Only helper accounts can perform this action.",
+                        context={"user_id": str(user_id), "role": user.role},
+                    )
+        elif required_role is not None and user.role != required_role:
             raise ForbiddenError(
                 detail=f"Only {required_role} accounts can perform this action.",
                 context={"user_id": str(user_id), "role": user.role},

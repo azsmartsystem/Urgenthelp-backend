@@ -19,7 +19,7 @@ BookingStatus = Literal[
 ]
 BookingUrgency = Literal["standard", "urgent"]
 MatchingMode = Literal["auto", "manual"]
-OfferStatus = Literal["pending", "accepted", "declined", "superseded", "expired"]
+OfferStatus = Literal["pending", "countered", "accepted", "declined", "superseded", "expired"]
 PriceConfidence = Literal["high", "medium", "low"]
 BookingSortBy = Literal["scheduled_at", "created_at"]
 SortOrder = Literal["asc", "desc"]
@@ -57,6 +57,7 @@ class CreateBookingRequest(AppBaseModel):
     scheduled_at: Annotated[datetime | None, Strict(False)] = None
     matching_mode: MatchingMode = "auto"
     notes: str | None = Field(default=None, max_length=1000)
+    customer_offer_price: float | None = Field(default=None, gt=0.0)
 
     @field_validator("scheduled_at")
     @classmethod
@@ -140,6 +141,19 @@ class CancelBookingRequest(AppBaseModel):
         return stripped or None
 
 
+class CounterOfferRequest(AppBaseModel):
+    """Payload for a helper to submit a counter-offer price."""
+
+    model_config = ConfigDict(
+        from_attributes=True,
+        strict=True,
+        populate_by_name=True,
+        extra="forbid",
+    )
+
+    proposed_price: float = Field(gt=0.0)
+
+
 class PriceRangeSchema(AppBaseModel):
     """Recommended price range returned by the pricing engine."""
 
@@ -158,6 +172,7 @@ class BookingOfferSummary(AppBaseModel):
     match_score: float
     rank: int
     status: OfferStatus
+    proposed_price: float | None = None
     responded_at: datetime | None = None
 
 
@@ -182,6 +197,7 @@ class BookingResponse(AppBaseModel):
     min_price: float | None = None
     recommended_price: float | None = None
     max_price: float | None = None
+    customer_offer_price: float | None = None
     agreed_price: float | None = None
     cancellation_reason: str | None = None
     cancelled_by: uuid.UUID | None = None

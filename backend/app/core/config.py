@@ -73,7 +73,7 @@ class Settings(BaseSettings):
 
     # ── Geocoding / Google Maps ──────────────────────────────────────────────
     GEOCODING_PROVIDER: Literal["nominatim", "google", "mock"] = "nominatim"
-    GEOCODING_TIMEOUT_SECONDS: float = Field(default=3.0, gt=0.1, le=30.0)
+    GEOCODING_TIMEOUT_SECONDS: float = Field(default=6.0, gt=0.1, le=30.0)
     GEOCODING_USER_AGENT: str = "UrgentHelp/0.1 (support@urgenthelp.com)"
     GEOCODING_CACHE_TTL_SECONDS: int = Field(default=2_592_000, ge=60)
     GEOCODING_RATE_LIMIT_PER_MINUTE: int = Field(default=15, ge=1)

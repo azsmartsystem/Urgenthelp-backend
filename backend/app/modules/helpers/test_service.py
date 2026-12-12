@@ -495,3 +495,107 @@ def test_get_my_helper_profile_router() -> None:
         assert resp.json()["user_id"] == str(user.id)
     finally:
         app.dependency_overrides.clear()
+
+
+# ─── Dual-Role & Become Helper Tests ────────────────────────────────────────
+
+
+@pytest.mark.asyncio
+async def test_become_helper_creates_profile_and_is_idempotent() -> None:
+    customer = _make_user(role="customer")
+    existing_profile = _make_profile(customer)
+
+    # First call: creates profile
+    db_first = AsyncMock()
+    db_first.add = MagicMock()
+    db_first.execute = AsyncMock(side_effect=[_scalar_result(customer), _scalar_result(None)])
+
+    async def _fake_refresh(obj: HelperProfile) -> None:
+        obj.id = existing_profile.id
+        obj.service_radius_km = 10.0
+        obj.is_available = False
+        obj.certifications = []
+        obj.avg_rating = 0.0
+        obj.completed_jobs_count = 0
+        obj.categories = []
+
+    db_first.refresh = AsyncMock(side_effect=_fake_refresh)
+    res_first = await HelperService(db=db_first).become_helper(customer.id)
+    db_first.add.assert_called_once()
+    db_first.commit.assert_awaited_once()
+    assert res_first.user_id == customer.id
+
+    # Second call: returns existing profile idempotently
+    db_second = AsyncMock()
+    db_second.add = MagicMock()
+    db_second.execute = AsyncMock(
+        side_effect=[_scalar_result(customer), _scalar_result(existing_profile)]
+    )
+    res_second = await HelperService(db=db_second).become_helper(customer.id)
+    db_second.add.assert_not_called()
+    db_second.commit.assert_not_awaited()
+    assert res_second.id == existing_profile.id
+
+
+@pytest.mark.asyncio
+async def test_become_helper_rejects_admin_inactive_and_missing_user() -> None:
+    db = AsyncMock()
+    service = HelperService(db=db)
+
+    admin = _make_user(role="admin")
+    db.execute = AsyncMock(return_value=_scalar_result(admin))
+    with pytest.raises(ForbiddenError):
+        await service.become_helper(admin.id)
+
+    inactive = _make_user(role="customer", is_active=False)
+    db.execute = AsyncMock(return_value=_scalar_result(inactive))
+    with pytest.raises(InactiveUserError):
+        await service.become_helper(inactive.id)
+
+    db.execute = AsyncMock(return_value=_scalar_result(None))
+    with pytest.raises(UserNotFoundError):
+        await service.become_helper(uuid.uuid4())
+
+
+@pytest.mark.asyncio
+async def test_get_my_profile_allows_dual_role_customer_with_helper_profile() -> None:
+    dual_user = _make_user(role="customer")
+    profile = _make_profile(dual_user)
+
+    db = AsyncMock()
+    db.execute = AsyncMock(
+        side_effect=[
+            _scalar_result(dual_user),
+            _scalar_result(profile.id),
+            _scalar_result(profile),
+        ]
+    )
+    res = await HelperService(db=db).get_my_profile(dual_user.id)
+    assert res.user_id == dual_user.id
+    assert res.id == profile.id
+
+
+def test_become_helper_router_endpoint() -> None:
+    customer = _make_user(role="customer")
+    profile = _make_profile(customer)
+    expected = HelperService._to_profile_response(customer, profile)
+
+    mock_service = AsyncMock(spec=HelperService)
+    mock_service.become_helper = AsyncMock(return_value=expected)
+
+    now = datetime.now(UTC)
+    app.dependency_overrides[get_current_user] = lambda: TokenPayload(
+        sub=str(customer.id),
+        role="customer",
+        iat=now,
+        exp=now + timedelta(hours=1),
+        type="access",
+    )
+    app.dependency_overrides[_get_helper_service] = lambda: mock_service
+    try:
+        client = TestClient(app)
+        resp = client.post("/api/v1/helpers/become")
+        assert resp.status_code == 200
+        assert resp.json()["user_id"] == str(customer.id)
+    finally:
+        app.dependency_overrides.clear()

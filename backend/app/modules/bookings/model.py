@@ -105,6 +105,7 @@ class Booking(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     min_price: Mapped[float | None] = mapped_column(Float, nullable=True)
     recommended_price: Mapped[float | None] = mapped_column(Float, nullable=True)
     max_price: Mapped[float | None] = mapped_column(Float, nullable=True)
+    customer_offer_price: Mapped[float | None] = mapped_column(Float, nullable=True)
     agreed_price: Mapped[float | None] = mapped_column(Float, nullable=True)
 
     cancellation_reason: Mapped[str | None] = mapped_column(Text, nullable=True)
@@ -176,6 +177,7 @@ class BookingOffer(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     status: Mapped[str] = mapped_column(
         Enum(
             "pending",
+            "countered",
             "accepted",
             "declined",
             "superseded",
@@ -187,6 +189,7 @@ class BookingOffer(UUIDPrimaryKeyMixin, TimestampMixin, Base):
         server_default=text("'pending'"),
         index=True,
     )
+    proposed_price: Mapped[float | None] = mapped_column(Float, nullable=True)
     responded_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
     booking: Mapped[Booking] = relationship("Booking", back_populates="offers")

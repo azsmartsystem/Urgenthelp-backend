@@ -37,6 +37,7 @@ class UserProfileResponse(AppBaseModel):
     latitude: float | None = None
     longitude: float | None = None
     profile_photo_url: str | None = None
+    has_helper_profile: bool = False
 
 
 class UpdateProfileRequest(AppBaseModel):

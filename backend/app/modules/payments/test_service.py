@@ -452,3 +452,104 @@ async def test_list_helper_payouts() -> None:
 def test_unused_payment_failed_error_import_sanity() -> None:
     err = PaymentFailedError()
     assert err.status_code == 402
+
+
+def test_payment_provider_toggle_and_settings_validation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from app.core.config import Settings, get_settings
+    from app.modules.payments.gateway import get_payment_gateway
+    from pydantic import ValidationError
+
+    base = get_settings()
+
+    mock_cfg = base.model_copy(
+        update={
+            "ENVIRONMENT": "development",
+            "PAYMENT_PROVIDER": "mock",
+            "PAYSTACK_SECRET_KEY": "sk_test_real_key_123",
+        }
+    )
+    assert isinstance(get_payment_gateway(mock_cfg), MockPaymentGateway)
+
+    live_dev_cfg = base.model_copy(
+        update={
+            "ENVIRONMENT": "development",
+            "PAYMENT_PROVIDER": "paystack",
+            "PAYSTACK_SECRET_KEY": "sk_test_real_key_123",
+        }
+    )
+    assert isinstance(get_payment_gateway(live_dev_cfg), PaystackGateway)
+
+    monkeypatch.setenv("PAYMENT_PROVIDER", "paystack")
+    monkeypatch.setenv("PAYSTACK_SECRET_KEY", "sk_test_CHANGE_ME")
+    with pytest.raises(ValidationError, match="PAYSTACK_SECRET_KEY"):
+        Settings()
+
+
+@pytest.mark.asyncio
+async def test_dual_role_customer_with_helper_profile_can_access_bank_account() -> None:
+    dual_user = _make_user(role="customer")
+    profile = HelperProfile(
+        id=uuid.uuid4(),
+        user_id=dual_user.id,
+        bank_code="058",
+        bank_name="GTBank",
+        account_number_last4="6789",
+        account_name="Adaeze Obi",
+        paystack_recipient_code="RCP_dual_058",
+    )
+
+    db = AsyncMock()
+    db.execute = AsyncMock(
+        side_effect=[
+            _scalar_result(dual_user),
+            _scalar_result(profile.id),
+            _scalar_result(profile),
+        ]
+    )
+    svc = PaymentService(db=db, gateway=MockPaymentGateway(), paystack_secret_key="sk_test_123")
+    res = await svc.get_helper_bank_account(dual_user.id)
+    assert res.is_verified is True
+    assert res.account_number_last4 == "6789"
+
+
+@pytest.mark.asyncio
+async def test_helper_role_can_initiate_booking_payment_and_admin_forbidden() -> None:
+    helper_customer = _make_user(role="helper")
+    assigned_helper = _make_user(role="helper")
+    booking = _make_booking(
+        customer_id=helper_customer.id,
+        helper_id=assigned_helper.id,
+        status="accepted",
+        agreed_price=8000.0,
+    )
+
+    db = AsyncMock()
+    db.add = MagicMock()
+    db.execute = AsyncMock(
+        side_effect=[
+            _scalar_result(helper_customer),
+            _scalar_result(booking),
+            _scalar_result(None),
+        ]
+    )
+
+    def _assign_id(obj: object) -> None:
+        if isinstance(obj, Payment):
+            obj.id = uuid.uuid4()
+
+    db.refresh = AsyncMock(side_effect=_assign_id)
+    svc = PaymentService(db=db, gateway=MockPaymentGateway(), paystack_secret_key="sk_test_123")
+    res = await svc.initiate_booking_payment(helper_customer.id, booking.id)
+    assert res.booking_id == booking.id
+    assert res.status == "pending"
+
+    admin = _make_user(role="admin")
+    db_admin = AsyncMock()
+    db_admin.execute = AsyncMock(return_value=_scalar_result(admin))
+    svc_admin = PaymentService(
+        db=db_admin, gateway=MockPaymentGateway(), paystack_secret_key="sk_test_123"
+    )
+    with pytest.raises(ForbiddenError):
+        await svc_admin.initiate_booking_payment(admin.id, booking.id)

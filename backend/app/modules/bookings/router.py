@@ -15,6 +15,7 @@ from app.modules.bookings.schemas import (
     BookingSortBy,
     BookingStatus,
     CancelBookingRequest,
+    CounterOfferRequest,
     CreateBookingRequest,
     CreateBookingResponse,
     MatchBookingResponse,
@@ -170,10 +171,63 @@ async def decline_booking(
     current_user: Annotated[TokenPayload, Depends(get_current_user)],
     service: Annotated[BookingService, Depends(_get_service)],
 ) -> BookingResponse:
-    """Decline a pending offer (reverts matched -> requested if no pending offers remain)."""
+    """Decline a pending offer (reverts matched -> requested if no active offers remain)."""
     return await service.decline_booking(
         booking_id=booking_id,
         helper_id=_parse_user_id(current_user),
+    )
+
+
+@router.post("/{booking_id}/counter-offer", response_model=BookingResponse, status_code=200)
+async def counter_offer_booking(
+    booking_id: uuid.UUID,
+    payload: CounterOfferRequest,
+    current_user: Annotated[TokenPayload, Depends(get_current_user)],
+    service: Annotated[BookingService, Depends(_get_service)],
+) -> BookingResponse:
+    """Submit a 1-round helper counter-offer price within ±30% of the recommended price."""
+    return await service.counter_offer(
+        booking_id=booking_id,
+        helper_id=_parse_user_id(current_user),
+        payload=payload,
+    )
+
+
+@router.post(
+    "/{booking_id}/offers/{offer_id}/accept",
+    response_model=BookingResponse,
+    status_code=200,
+)
+async def accept_counter_offer(
+    booking_id: uuid.UUID,
+    offer_id: uuid.UUID,
+    current_user: Annotated[TokenPayload, Depends(get_current_user)],
+    service: Annotated[BookingService, Depends(_get_service)],
+) -> BookingResponse:
+    """Customer accepts a helper's counter-offer (matched -> accepted)."""
+    return await service.accept_counter_offer(
+        booking_id=booking_id,
+        offer_id=offer_id,
+        customer_id=_parse_user_id(current_user),
+    )
+
+
+@router.post(
+    "/{booking_id}/offers/{offer_id}/decline",
+    response_model=BookingResponse,
+    status_code=200,
+)
+async def decline_counter_offer(
+    booking_id: uuid.UUID,
+    offer_id: uuid.UUID,
+    current_user: Annotated[TokenPayload, Depends(get_current_user)],
+    service: Annotated[BookingService, Depends(_get_service)],
+) -> BookingResponse:
+    """Customer declines a helper's counter-offer (reverts to requested if none remain)."""
+    return await service.decline_counter_offer(
+        booking_id=booking_id,
+        offer_id=offer_id,
+        customer_id=_parse_user_id(current_user),
     )
 
 

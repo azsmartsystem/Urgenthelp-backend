@@ -1412,3 +1412,36 @@ async def test_update_profile_explicit_overwrite_and_failed_lookup_behavior(
     assert failed.latitude == 6.4474
     assert failed.longitude == 3.4723
     assert user.address is None
+
+
+# ─── Dual-Role has_helper_profile Tests ───────────────────────────────────────
+
+
+@pytest.mark.asyncio
+async def test_get_me_has_helper_profile_reflects_role_and_db_row(
+    user_service: UserService,
+    mock_db: AsyncMock,
+) -> None:
+    # 1. Customer without HelperProfile row -> False
+    customer_id = uuid.uuid4()
+    customer = _make_user(user_id=customer_id)
+    mock_db.get.return_value = customer
+    mock_db.execute.return_value = _db_returning(None)
+    res_customer = await user_service.get_me(customer_id)
+    assert res_customer.has_helper_profile is False
+
+    # 2. Customer with existing HelperProfile row -> True
+    profile_id = uuid.uuid4()
+    mock_db.execute.return_value = _db_returning(profile_id)
+    res_dual = await user_service.get_me(customer_id)
+    assert res_dual.has_helper_profile is True
+
+    # 3. Helper role -> True without querying HelperProfile
+    mock_db.execute.reset_mock()
+    helper_id = uuid.uuid4()
+    helper = _make_user(user_id=helper_id)
+    helper.role = "helper"
+    mock_db.get.return_value = helper
+    res_helper = await user_service.get_me(helper_id)
+    assert res_helper.has_helper_profile is True
+    mock_db.execute.assert_not_awaited()

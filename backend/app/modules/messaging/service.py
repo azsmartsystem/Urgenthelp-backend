@@ -261,8 +261,12 @@ class MessagingService:
         user: User,
         *,
         is_online: bool,
+        booking: Booking | None = None,
     ) -> CounterpartySummary:
-        role: ParticipantRole = "helper" if user.role == "helper" else "customer"
+        if booking is not None:
+            role: ParticipantRole = "helper" if booking.helper_id == user.id else "customer"
+        else:
+            role = "helper" if user.role == "helper" else "customer"
         return CounterpartySummary(
             id=user.id,
             full_name=user.full_name,
@@ -525,6 +529,7 @@ class MessagingService:
                     counterparty=self._to_counterparty_summary(
                         counterparty,
                         is_online=counterparty.id in online_ids,
+                        booking=booking,
                     ),
                     last_message=last_msg_dto,
                     unread_count=unread_by_conv.get(conv.id, 0),
@@ -581,7 +586,7 @@ class MessagingService:
         online_ids = await self.get_online_user_ids(u.id for u in participant_users)
 
         participants = [
-            self._to_counterparty_summary(u, is_online=u.id in online_ids)
+            self._to_counterparty_summary(u, is_online=u.id in online_ids, booking=booking)
             for u in participant_users
         ]
 
@@ -594,6 +599,7 @@ class MessagingService:
                 counterparty_summary = self._to_counterparty_summary(
                     counterparty_user,
                     is_online=counterparty_user.id in online_ids,
+                    booking=booking,
                 )
 
         if conversation is None:

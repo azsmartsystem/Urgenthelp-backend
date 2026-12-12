@@ -4,6 +4,7 @@ No HTTP awareness here. Receives typed inputs, returns typed outputs,
 raises typed exceptions.
 """
 
+import inspect
 import uuid
 from datetime import UTC, datetime
 
@@ -32,6 +33,7 @@ from app.core.storage import (
     validate_document_upload,
     validate_image_upload,
 )
+from app.modules.helpers.model import HelperProfile
 from app.modules.notifications.service import NotificationService
 from app.modules.users.model import IdentityVerification, User
 from app.modules.users.schemas import (
@@ -88,7 +90,19 @@ class UserService:
             raise InactiveUserError(context={"user_id": str(user_id)})
         return user
 
-    def _to_profile_response(self, user: User) -> UserProfileResponse:
+    async def _has_helper_profile(self, user: User) -> bool:
+        if user.role == "helper":
+            return True
+        result = await self._db.execute(
+            select(HelperProfile.id).where(HelperProfile.user_id == user.id)
+        )
+        helper_profile_id: object = result.scalar_one_or_none()
+        if inspect.iscoroutine(helper_profile_id):
+            helper_profile_id.close()
+            return False
+        return isinstance(helper_profile_id, uuid.UUID)
+
+    async def _to_profile_response(self, user: User) -> UserProfileResponse:
         resolved_photo_url: str | None = None
         raw_photo = (user.profile_photo_url or "").strip()
         if raw_photo:
@@ -104,16 +118,22 @@ class UserService:
                         error=str(exc),
                     )
                     resolved_photo_url = None
+        has_helper_profile = await self._has_helper_profile(user)
         response = UserProfileResponse.model_validate(user)
+        updates: dict[str, object] = {}
         if resolved_photo_url != response.profile_photo_url:
-            return response.model_copy(update={"profile_photo_url": resolved_photo_url})
+            updates["profile_photo_url"] = resolved_photo_url
+        if has_helper_profile != response.has_helper_profile:
+            updates["has_helper_profile"] = has_helper_profile
+        if updates:
+            return response.model_copy(update=updates)
         return response
 
     async def get_me(self, user_id: uuid.UUID) -> UserProfileResponse:
         """Fetch the authenticated active user's profile with resolved photo URL."""
         user = await self._get_active_user(user_id)
         logger.info("user_profile_fetched", user_id=str(user_id))
-        return self._to_profile_response(user)
+        return await self._to_profile_response(user)
 
     async def update_profile(
         self,
@@ -180,7 +200,7 @@ class UserService:
                 updated_fields=sorted(fields_set),
                 reverse_geocoded=False,
             )
-        return self._to_profile_response(user)
+        return await self._to_profile_response(user)
 
     async def upload_profile_photo(
         self,
@@ -232,7 +252,7 @@ class UserService:
             content_type=validated.content_type,
             size_bytes=len(validated.data),
         )
-        return self._to_profile_response(user)
+        return await self._to_profile_response(user)
 
     async def request_email_verification(
         self,

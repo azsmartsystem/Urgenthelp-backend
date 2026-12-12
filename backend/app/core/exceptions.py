@@ -268,6 +268,13 @@ class HelperBusyError(UrgentHelpError):
     status_code: int = status.HTTP_409_CONFLICT
 
 
+@dataclass
+class PriceOutOfRangeError(UrgentHelpError):
+    code: str = "BOOKING_PRICE_OUT_OF_RANGE"
+    detail: str = "Proposed price must be within ±30% of the recommended price."
+    status_code: int = status.HTTP_422_UNPROCESSABLE_CONTENT
+
+
 # ─── Payments ─────────────────────────────────────────────────────────────────
 
 

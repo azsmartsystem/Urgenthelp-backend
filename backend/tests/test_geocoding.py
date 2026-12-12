@@ -80,6 +80,36 @@ async def test_nominatim_provider_falls_back_without_road_and_handles_failures()
         provider = NominatimGeocodingProvider(http_client=client)
         assert await provider.reverse_geocode(6.4474, 3.4723) == "Lekki Phase 1, Lagos"
 
+    def state_district_handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={
+                "address": {
+                    "locality": "Tarauni",
+                    "state_district": "Kano",
+                }
+            },
+        )
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(state_district_handler)) as client:
+        provider = NominatimGeocodingProvider(http_client=client)
+        assert await provider.reverse_geocode(12.0195, 8.5274) == "Tarauni, Kano"
+
+    def display_name_only_handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={
+                "display_name": "Nassarawa, 700213, Kano, Nigeria",
+                "address": {"country": "Nigeria"},
+            },
+        )
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(display_name_only_handler)
+    ) as client:
+        provider = NominatimGeocodingProvider(http_client=client)
+        assert await provider.reverse_geocode(12.0195, 8.5274) == "Nassarawa, Kano, Nigeria"
+
     def rate_limited_handler(request: httpx.Request) -> httpx.Response:
         return httpx.Response(429, text="Too Many Requests")
 
