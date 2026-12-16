@@ -558,7 +558,7 @@
                 "me"
               ]
             },
-            "description": "Return the authenticated user's saved profile, including persisted address and coordinates."
+            "description": "Return the authenticated user's saved profile, including address and coordinates."
           },
           "response": []
         },
@@ -777,12 +777,80 @@
             "description": "Resolve coordinates into a human-readable street/area preview without saving.\n\nIntended for prompting users who already have a saved manual address before replacing it\nvia `PUT /api/v1/users/me`. Protected by authentication and per-user rate limiting; returns\n`address: null` when the upstream geocoding lookup fails or yields no area label."
           },
           "response": []
+        },
+        {
+          "name": "Compute road route polyline and ETA between two coordinates",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{base_url}}/api/v1/geo/route",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "geo",
+                "route"
+              ],
+              "query": [
+                {
+                  "key": "origin_lat",
+                  "value": "1.0",
+                  "disabled": false,
+                  "description": "Origin WGS84 latitude."
+                },
+                {
+                  "key": "origin_lng",
+                  "value": "1.0",
+                  "disabled": false,
+                  "description": "Origin WGS84 longitude."
+                },
+                {
+                  "key": "dest_lat",
+                  "value": "1.0",
+                  "disabled": false,
+                  "description": "Destination WGS84 latitude."
+                },
+                {
+                  "key": "dest_lng",
+                  "value": "1.0",
+                  "disabled": false,
+                  "description": "Destination WGS84 longitude."
+                }
+              ]
+            },
+            "description": "Compute a road route and ETA between origin and destination coordinates.\n\nProtected by authentication and per-user rate limiting; degrades gracefully to a\nstraight-line Haversine fallback (25 km/h) when OSRM is unavailable."
+          },
+          "response": []
         }
       ]
     },
     {
       "name": "Helpers",
       "item": [
+        {
+          "name": "Become Helper",
+          "request": {
+            "method": "POST",
+            "header": [],
+            "url": {
+              "raw": "{{base_url}}/api/v1/helpers/become",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "helpers",
+                "become"
+              ]
+            },
+            "description": "Activate helper capability for the authenticated active non-admin user."
+          },
+          "response": []
+        },
         {
           "name": "Get My Helper Profile",
           "request": {
@@ -1112,7 +1180,7 @@
             "description": "Create a new booking and return its recommended price range.",
             "body": {
               "mode": "raw",
-              "raw": "{\n  \"category_id\": \"00000000-0000-0000-0000-000000000000\",\n  \"address\": \"string\",\n  \"latitude\": 1.0,\n  \"longitude\": 1.0,\n  \"urgency\": \"standard\",\n  \"duration_hours\": 1.0,\n  \"scheduled_at\": \"2026-12-01T10:00:00Z\",\n  \"matching_mode\": \"auto\",\n  \"notes\": \"string\"\n}",
+              "raw": "{\n  \"category_id\": \"00000000-0000-0000-0000-000000000000\",\n  \"address\": \"string\",\n  \"latitude\": 1.0,\n  \"longitude\": 1.0,\n  \"urgency\": \"standard\",\n  \"duration_hours\": 1.0,\n  \"scheduled_at\": \"2026-12-01T10:00:00Z\",\n  \"matching_mode\": \"auto\",\n  \"notes\": \"string\",\n  \"customer_offer_price\": 1.0\n}",
               "options": {
                 "raw": {
                   "language": "json"
@@ -1284,7 +1352,122 @@
                 }
               ]
             },
-            "description": "Decline a pending offer (reverts matched -> requested if no pending offers remain)."
+            "description": "Decline a pending offer (reverts matched -> requested if no active offers remain)."
+          },
+          "response": []
+        },
+        {
+          "name": "Counter Offer Booking",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/api/v1/bookings/:booking_id/counter-offer",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "bookings",
+                ":booking_id",
+                "counter-offer"
+              ],
+              "variable": [
+                {
+                  "key": "booking_id",
+                  "value": "00000000-0000-0000-0000-000000000000",
+                  "description": ""
+                }
+              ]
+            },
+            "description": "Submit a 1-round helper counter-offer price within \u00b130% of the recommended price.",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"proposed_price\": 1.0\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "Accept Counter Offer",
+          "request": {
+            "method": "POST",
+            "header": [],
+            "url": {
+              "raw": "{{base_url}}/api/v1/bookings/:booking_id/offers/:offer_id/accept",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "bookings",
+                ":booking_id",
+                "offers",
+                ":offer_id",
+                "accept"
+              ],
+              "variable": [
+                {
+                  "key": "booking_id",
+                  "value": "00000000-0000-0000-0000-000000000000",
+                  "description": ""
+                },
+                {
+                  "key": "offer_id",
+                  "value": "00000000-0000-0000-0000-000000000000",
+                  "description": ""
+                }
+              ]
+            },
+            "description": "Customer accepts a helper's counter-offer (matched -> accepted)."
+          },
+          "response": []
+        },
+        {
+          "name": "Decline Counter Offer",
+          "request": {
+            "method": "POST",
+            "header": [],
+            "url": {
+              "raw": "{{base_url}}/api/v1/bookings/:booking_id/offers/:offer_id/decline",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "bookings",
+                ":booking_id",
+                "offers",
+                ":offer_id",
+                "decline"
+              ],
+              "variable": [
+                {
+                  "key": "booking_id",
+                  "value": "00000000-0000-0000-0000-000000000000",
+                  "description": ""
+                },
+                {
+                  "key": "offer_id",
+                  "value": "00000000-0000-0000-0000-000000000000",
+                  "description": ""
+                }
+              ]
+            },
+            "description": "Customer declines a helper's counter-offer (reverts to requested if none remain)."
           },
           "response": []
         },
@@ -1567,7 +1750,7 @@
                 "webhook"
               ]
             },
-            "description": "Receive and verify Paystack webhook notifications.",
+            "description": "Receive and verify Paystack webhook notifications (v2 and legacy headers).",
             "auth": {
               "type": "noauth"
             }
@@ -1635,6 +1818,250 @@
               ]
             },
             "description": "List the authenticated helper's payout history."
+          },
+          "response": []
+        }
+      ]
+    },
+    {
+      "name": "Messaging",
+      "item": [
+        {
+          "name": "Issue Ws Ticket",
+          "request": {
+            "method": "POST",
+            "header": [],
+            "url": {
+              "raw": "{{base_url}}/api/v1/messages/ws-ticket",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "messages",
+                "ws-ticket"
+              ]
+            },
+            "description": "Issue a single-use 30-second WebSocket authentication ticket."
+          },
+          "response": []
+        },
+        {
+          "name": "List Conversations",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{base_url}}/api/v1/messages/conversations",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "messages",
+                "conversations"
+              ],
+              "query": [
+                {
+                  "key": "page",
+                  "value": "1",
+                  "disabled": true,
+                  "description": ""
+                },
+                {
+                  "key": "page_size",
+                  "value": "20",
+                  "disabled": true,
+                  "description": ""
+                }
+              ]
+            },
+            "description": "List the authenticated user's booking conversations ordered by most recent activity."
+          },
+          "response": []
+        },
+        {
+          "name": "Get Conversation History",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{base_url}}/api/v1/messages/:booking_id",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "messages",
+                ":booking_id"
+              ],
+              "variable": [
+                {
+                  "key": "booking_id",
+                  "value": "00000000-0000-0000-0000-000000000000",
+                  "description": ""
+                }
+              ],
+              "query": [
+                {
+                  "key": "page",
+                  "value": "1",
+                  "disabled": true,
+                  "description": ""
+                },
+                {
+                  "key": "page_size",
+                  "value": "50",
+                  "disabled": true,
+                  "description": ""
+                }
+              ]
+            },
+            "description": "Fetch paginated message history for a booking (participants or read-only admin)."
+          },
+          "response": []
+        },
+        {
+          "name": "Send Text Message",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/api/v1/messages/:booking_id",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "messages",
+                ":booking_id"
+              ],
+              "variable": [
+                {
+                  "key": "booking_id",
+                  "value": "00000000-0000-0000-0000-000000000000",
+                  "description": ""
+                }
+              ]
+            },
+            "description": "Send a text message in a booking conversation (REST fallback).",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"content\": \"string\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "Send Image Message",
+          "request": {
+            "method": "POST",
+            "header": [],
+            "url": {
+              "raw": "{{base_url}}/api/v1/messages/:booking_id/image",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "messages",
+                ":booking_id",
+                "image"
+              ],
+              "variable": [
+                {
+                  "key": "booking_id",
+                  "value": "00000000-0000-0000-0000-000000000000",
+                  "description": ""
+                }
+              ]
+            },
+            "description": "Upload an image attachment (JPEG/PNG/WebP, max 5 MiB) and send it in chat.",
+            "body": {
+              "mode": "formdata",
+              "formdata": [
+                {
+                  "key": "file",
+                  "type": "file",
+                  "src": []
+                },
+                {
+                  "key": "caption",
+                  "value": "string",
+                  "type": "text"
+                }
+              ]
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "Mark Messages Read",
+          "request": {
+            "method": "POST",
+            "header": [],
+            "url": {
+              "raw": "{{base_url}}/api/v1/messages/:booking_id/read",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "messages",
+                ":booking_id",
+                "read"
+              ],
+              "variable": [
+                {
+                  "key": "booking_id",
+                  "value": "00000000-0000-0000-0000-000000000000",
+                  "description": ""
+                }
+              ]
+            },
+            "description": "Mark all unread counterparty messages in a booking conversation as read."
+          },
+          "response": []
+        }
+      ]
+    },
+    {
+      "name": "Tracking",
+      "item": [
+        {
+          "name": "Issue Ws Ticket",
+          "request": {
+            "method": "POST",
+            "header": [],
+            "url": {
+              "raw": "{{base_url}}/api/v1/tracking/ws-ticket",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "tracking",
+                "ws-ticket"
+              ]
+            },
+            "description": "Issue a single-use 30-second tracking WebSocket authentication ticket."
           },
           "response": []
         }
