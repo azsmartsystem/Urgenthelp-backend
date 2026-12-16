@@ -22,12 +22,14 @@ from app.core.exceptions import (
 from app.modules.bookings.model import Booking
 from app.modules.helpers.model import HelperProfile
 from app.modules.payments.gateway import (
+    GatewayVerifyResult,
     MockPaymentGateway,
     PaystackGateway,
     calculate_customer_checkout_amounts,
     is_paystack_webhook_event,
     paystack_checkout_fee_kobo,
     verify_paystack_signature,
+    verify_paystack_v2_signature,
 )
 from app.modules.payments.model import Payment, Payout
 from app.modules.payments.schemas import SetHelperBankAccountRequest
@@ -544,6 +546,7 @@ async def test_helper_role_can_initiate_booking_payment_and_admin_forbidden() ->
     res = await svc.initiate_booking_payment(helper_customer.id, booking.id)
     assert res.booking_id == booking.id
     assert res.status == "pending"
+    assert res.access_code is not None and res.access_code.startswith("acc_")
 
     admin = _make_user(role="admin")
     db_admin = AsyncMock()
@@ -553,3 +556,210 @@ async def test_helper_role_can_initiate_booking_payment_and_admin_forbidden() ->
     )
     with pytest.raises(ForbiddenError):
         await svc_admin.initiate_booking_payment(admin.id, booking.id)
+
+
+def test_verify_paystack_v2_signature_valid_rotation_and_replay_rejection() -> None:
+    secret = "whsec_test_secret_123"
+    payload = b'{"event":"charge.success","data":{"reference":"UH-123"}}'
+    ts = 1_760_000_000
+    digest = hmac.new(
+        secret.encode("utf-8"),
+        f"{ts}.".encode() + payload,
+        hashlib.sha512,
+    ).hexdigest()
+
+    valid_header = f"t={ts},v1=whk_c0a6dcde:{digest}"
+    assert verify_paystack_v2_signature(payload, valid_header, secret, now=float(ts + 10)) is True
+
+    # Multiple v1 signatures during secret rotation — second matches
+    rotated_header = f"t={ts},v1=whk_old:0000deadbeef,v1=whk_new:{digest}"
+    assert verify_paystack_v2_signature(payload, rotated_header, secret, now=float(ts + 10)) is True
+
+    # Replay attack (> 300s old)
+    assert verify_paystack_v2_signature(payload, valid_header, secret, now=float(ts + 301)) is False
+
+    # Tampered payload or wrong secret
+    assert (
+        verify_paystack_v2_signature(b'{"event":"tampered"}', valid_header, secret, now=float(ts))
+        is False
+    )
+    assert (
+        verify_paystack_v2_signature(payload, valid_header, "whsec_wrong", now=float(ts)) is False
+    )
+    assert verify_paystack_v2_signature(payload, "malformed", secret, now=float(ts)) is False
+
+
+@pytest.mark.asyncio
+async def test_webhook_accepts_v2_signature_and_ping_with_restricted_api_key() -> None:
+    webhook_secret = "whsec_live_rotation_key"
+    ping_body = b'{"event":"ping"}'
+    ts = int(datetime.now(UTC).timestamp())
+    digest = hmac.new(
+        webhook_secret.encode("utf-8"),
+        f"{ts}.".encode() + ping_body,
+        hashlib.sha512,
+    ).hexdigest()
+    v2_header = f"t={ts},v1=whk_c0a6dcde:{digest}"
+
+    svc = PaymentService(
+        db=AsyncMock(),
+        gateway=MockPaymentGateway(),
+        paystack_secret_key="rk_test_restricted_only",
+        paystack_webhook_secret=webhook_secret,
+    )
+
+    ack = await svc.handle_paystack_webhook(
+        ping_body,
+        signature="legacy-from-sk-that-does-not-match-rk",
+        v2_signature=v2_header,
+    )
+    assert ack.received is True
+    assert ack.event == "ping"
+    assert ack.handled is False
+
+    with pytest.raises(InvalidWebhookSignatureError):
+        await svc.handle_paystack_webhook(
+            ping_body,
+            signature="",
+            v2_signature=f"t={ts},v1=whk_c0a6dcde:badhash",
+        )
+
+
+@pytest.mark.asyncio
+async def test_list_banks_uses_redis_cache_and_falls_back_on_redis_error() -> None:
+    gw = MockPaymentGateway()
+    gw_spy = AsyncMock(wraps=gw.list_banks)
+    gw.list_banks = gw_spy  # type: ignore[method-assign]  # spy on mock gateway method
+
+    redis = AsyncMock()
+    redis.get = AsyncMock(return_value=None)
+    redis.set = AsyncMock(return_value=True)
+
+    svc = PaymentService(
+        db=AsyncMock(),
+        gateway=gw,
+        paystack_secret_key="sk_test_123",
+        redis=redis,
+        banks_cache_ttl_seconds=86_400,
+    )
+
+    # First call: cache miss -> calls gateway & populates Redis
+    first = await svc.list_banks()
+    assert len(first) == 8
+    assert gw_spy.await_count == 1
+    redis.set.assert_awaited_once()
+    assert redis.set.await_args is not None
+    cached_payload = redis.set.await_args.args[1]
+
+    # Second call: cache hit -> does not call gateway again
+    redis.get = AsyncMock(return_value=cached_payload)
+    second = await svc.list_banks()
+    assert second == first
+    assert gw_spy.await_count == 1
+
+    # Redis failure -> degrades gracefully to gateway
+    redis.get = AsyncMock(side_effect=RuntimeError("redis down"))
+    redis.set = AsyncMock(side_effect=RuntimeError("redis down"))
+    third = await svc.list_banks()
+    assert len(third) == 8
+    assert gw_spy.await_count == 2
+
+
+@pytest.mark.asyncio
+async def test_get_booking_payment_summary_reconciles_pending_via_verify() -> None:
+    now = datetime.now(UTC)
+    customer = _make_user(role="customer")
+    helper = _make_user(role="helper")
+    booking = _make_booking(
+        customer_id=customer.id,
+        helper_id=helper.id,
+        status="in_progress",
+        agreed_price=7000.0,
+    )
+    payment = Payment(
+        id=uuid.uuid4(),
+        booking_id=booking.id,
+        customer_id=customer.id,
+        reference="UH-9247d14b-feaa8c7709",
+        provider="paystack",
+        currency="NGN",
+        amount_kobo=700_000,
+        customer_fee_kobo=20_813,
+        total_charged_kobo=720_813,
+        platform_commission_kobo=70_000,
+        helper_payout_kobo=630_000,
+        status="pending",
+        authorization_url="https://checkout.paystack.com/lzrgtr7koped1ee",
+        created_at=now,
+        updated_at=now,
+    )
+
+    db = AsyncMock()
+    db.execute = AsyncMock(
+        side_effect=[
+            _scalar_result(customer),
+            _scalar_result(booking),
+            _scalar_result(payment),
+            _scalar_result(None),
+        ]
+    )
+    gw = MockPaymentGateway(
+        verified_results={
+            payment.reference: GatewayVerifyResult(
+                reference=payment.reference,
+                status="success",
+                amount_kobo=720_813,
+                gateway_reference="99887766",
+            )
+        }
+    )
+
+    svc = PaymentService(db=db, gateway=gw, paystack_secret_key="rk_test_123")
+    summary = await svc.get_booking_payment_summary(booking.id, customer.id)
+
+    assert summary.payment.status == "paid"
+    assert summary.payment.gateway_reference == "99887766"
+    assert summary.payment.paid_at is not None
+    db.commit.assert_awaited_once()
+
+    # Underpaid verification must NOT flip status to paid
+    underpaid_payment = Payment(
+        id=uuid.uuid4(),
+        booking_id=booking.id,
+        customer_id=customer.id,
+        reference="UH-underpaid-1",
+        provider="paystack",
+        currency="NGN",
+        amount_kobo=700_000,
+        customer_fee_kobo=20_813,
+        total_charged_kobo=720_813,
+        platform_commission_kobo=70_000,
+        helper_payout_kobo=630_000,
+        status="pending",
+        authorization_url="https://checkout.paystack.com/underpaid",
+        created_at=now,
+        updated_at=now,
+    )
+    db_under = AsyncMock()
+    db_under.execute = AsyncMock(
+        side_effect=[
+            _scalar_result(customer),
+            _scalar_result(booking),
+            _scalar_result(underpaid_payment),
+            _scalar_result(None),
+        ]
+    )
+    gw_under = MockPaymentGateway(
+        verified_results={
+            underpaid_payment.reference: GatewayVerifyResult(
+                reference=underpaid_payment.reference,
+                status="success",
+                amount_kobo=500_000,
+                gateway_reference="111",
+            )
+        }
+    )
+    svc_under = PaymentService(db=db_under, gateway=gw_under, paystack_secret_key="rk_test_123")
+    res_under = await svc_under.get_booking_payment_summary(booking.id, customer.id)
+    assert res_under.payment.status == "pending"
+    db_under.commit.assert_not_awaited()

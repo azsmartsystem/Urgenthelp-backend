@@ -8,6 +8,7 @@ import uuid
 from datetime import UTC, datetime
 from typing import cast
 
+import redis.asyncio as aioredis
 import structlog
 from app.core.exceptions import (
     BookingNotFoundError,
@@ -29,6 +30,7 @@ from app.modules.payments.gateway import (
     calculate_customer_checkout_amounts,
     is_paystack_webhook_event,
     verify_paystack_signature,
+    verify_paystack_v2_signature,
 )
 from app.modules.payments.model import Payment, Payout
 from app.modules.payments.schemas import (
@@ -52,6 +54,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 logger = structlog.get_logger(__name__)
 
 _PAYABLE_BOOKING_STATUSES: frozenset[str] = frozenset({"accepted", "en_route", "in_progress"})
+_BANKS_CACHE_KEY = "paystack:banks:ngn"
+_WEBHOOK_PING_EVENTS: frozenset[str] = frozenset({"ping", "webhook.ping", "webhook.test"})
 
 
 class PaymentService:
@@ -63,12 +67,18 @@ class PaymentService:
         gateway: PaymentGateway,
         *,
         paystack_secret_key: str,
+        paystack_webhook_secret: str | None = None,
         commission_rate: float = 0.10,
+        redis: aioredis.Redis | None = None,
+        banks_cache_ttl_seconds: int = 86_400,
     ) -> None:
         self._db = db
         self._gateway = gateway
         self._paystack_secret_key = paystack_secret_key
+        self._paystack_webhook_secret = paystack_webhook_secret
         self._commission_rate = commission_rate
+        self._redis = redis
+        self._banks_cache_ttl_seconds = banks_cache_ttl_seconds
 
     # ─── Helpers ──────────────────────────────────────────────────────────────
 
@@ -157,9 +167,38 @@ class PaymentService:
     # ─── Bank Accounts ────────────────────────────────────────────────────────
 
     async def list_banks(self) -> list[BankResponse]:
-        """List supported Nigerian banks from the payment gateway."""
+        """List supported Nigerian banks, cached in Redis when available."""
+        if self._redis is not None:
+            try:
+                cached = await self._redis.get(_BANKS_CACHE_KEY)
+                if isinstance(cached, str) and cached:
+                    raw_items: object = json.loads(cached)
+                    if isinstance(raw_items, list):
+                        parsed_banks = [
+                            BankResponse.model_validate(item)
+                            for item in raw_items
+                            if isinstance(item, dict)
+                        ]
+                        if parsed_banks:
+                            return parsed_banks
+            except Exception as exc:
+                logger.warning("banks_cache_read_failed", error=str(exc))
+
         banks = await self._gateway.list_banks()
-        return [BankResponse(name=b.name, code=b.code, slug=b.slug) for b in banks]
+        responses = [BankResponse(name=b.name, code=b.code, slug=b.slug) for b in banks]
+
+        if self._redis is not None and responses:
+            try:
+                serialized = json.dumps([item.model_dump() for item in responses])
+                await self._redis.set(
+                    _BANKS_CACHE_KEY,
+                    serialized,
+                    ex=self._banks_cache_ttl_seconds,
+                )
+            except Exception as exc:
+                logger.warning("banks_cache_write_failed", error=str(exc))
+
+        return responses
 
     async def set_helper_bank_account(
         self,
@@ -322,6 +361,7 @@ class PaymentService:
             currency=payment.currency,
             status=cast(PaymentStatus, payment.status),
             authorization_url=payment.authorization_url or init_result.authorization_url,
+            access_code=init_result.access_code,
             amount_kobo=payment.amount_kobo,
             customer_fee_kobo=payment.customer_fee_kobo,
             total_charged_kobo=payment.total_charged_kobo,
@@ -336,9 +376,20 @@ class PaymentService:
         self,
         raw_body: bytes,
         signature: str,
+        *,
+        v2_signature: str = "",
     ) -> WebhookAckResponse:
-        """Verify Paystack HMAC-SHA512 signature and process charge/transfer/refund events."""
-        if not verify_paystack_signature(raw_body, signature, self._paystack_secret_key):
+        """Verify Paystack HMAC-SHA512 signature (v2 or legacy) and process events."""
+        if self._paystack_webhook_secret and v2_signature:
+            is_valid = verify_paystack_v2_signature(
+                raw_body,
+                v2_signature,
+                self._paystack_webhook_secret,
+            )
+        else:
+            is_valid = verify_paystack_signature(raw_body, signature, self._paystack_secret_key)
+
+        if not is_valid:
             logger.warning("paystack_webhook_invalid_signature")
             raise InvalidWebhookSignatureError()
 
@@ -346,6 +397,14 @@ class PaymentService:
             parsed: object = json.loads(raw_body.decode("utf-8"))
         except (UnicodeDecodeError, ValueError) as exc:
             raise PaymentFailedError(detail="Malformed webhook payload.") from exc
+
+        if (
+            isinstance(parsed, dict)
+            and isinstance(parsed.get("event"), str)
+            and parsed["event"] in _WEBHOOK_PING_EVENTS
+        ):
+            logger.info("paystack_webhook_ping_received", webhook_event=parsed["event"])
+            return WebhookAckResponse(received=True, event=parsed["event"], handled=False)
 
         if not is_paystack_webhook_event(parsed):
             raise PaymentFailedError(detail="Unexpected Paystack webhook shape.")
@@ -575,6 +634,56 @@ class PaymentService:
 
     # ─── Read / History ───────────────────────────────────────────────────────
 
+    async def _reconcile_pending_payment(self, payment: Payment) -> None:
+        """Actively verify a pending Paystack payment via /transaction/verify/{ref}."""
+        if payment.status != "pending" or payment.provider != "paystack":
+            return
+        if payment.authorization_url and "/mock/" in payment.authorization_url:
+            return
+
+        try:
+            verified = await self._gateway.verify_transaction(payment.reference)
+        except Exception as exc:
+            logger.warning(
+                "paystack_verify_reconcile_failed",
+                payment_id=str(payment.id),
+                reference=payment.reference,
+                error=str(exc),
+            )
+            return
+
+        if verified.status == "success":
+            if verified.amount_kobo < payment.total_charged_kobo:
+                logger.error(
+                    "paystack_verify_underpaid",
+                    reference=payment.reference,
+                    expected_kobo=payment.total_charged_kobo,
+                    received_kobo=verified.amount_kobo,
+                )
+                return
+            payment.status = "paid"
+            payment.paid_at = datetime.now(UTC)
+            payment.gateway_reference = verified.gateway_reference or payment.reference
+            await self._db.commit()
+            await self._db.refresh(payment)
+            logger.info(
+                "paystack_charge_confirmed_via_verify",
+                payment_id=str(payment.id),
+                booking_id=str(payment.booking_id),
+                reference=payment.reference,
+            )
+        elif verified.status in {"failed", "reversed"}:
+            payment.status = "failed"
+            await self._db.commit()
+            await self._db.refresh(payment)
+            logger.warning(
+                "paystack_charge_failed_via_verify",
+                payment_id=str(payment.id),
+                booking_id=str(payment.booking_id),
+                reference=payment.reference,
+                gateway_status=verified.status,
+            )
+
     async def get_booking_payment_summary(
         self,
         booking_id: uuid.UUID,
@@ -602,6 +711,8 @@ class PaymentService:
         payment = payment_res.scalar_one_or_none()
         if payment is None:
             raise PaymentNotFoundError(context={"booking_id": str(booking_id)})
+
+        await self._reconcile_pending_payment(payment)
 
         payout_res = await self._db.execute(select(Payout).where(Payout.booking_id == booking_id))
         payout = payout_res.scalar_one_or_none()

@@ -2,8 +2,10 @@
 
 import hashlib
 import hmac
+import time
 from dataclasses import dataclass
 from typing import Protocol, TypedDict, TypeGuard
+from urllib.parse import quote
 
 import httpx
 import structlog
@@ -64,6 +66,14 @@ class GatewayTransferResult:
 class GatewayRefundResult:
     reference: str
     status: str
+
+
+@dataclass(frozen=True, slots=True)
+class GatewayVerifyResult:
+    reference: str
+    status: str
+    amount_kobo: int
+    gateway_reference: str | None = None
 
 
 def paystack_checkout_fee_kobo(gross_kobo: int) -> int:
@@ -127,11 +137,57 @@ def calculate_customer_checkout_amounts(
 
 
 def verify_paystack_signature(payload: bytes, signature: str, secret: str) -> bool:
-    """Verify Paystack `x-paystack-signature` HMAC-SHA512 digest."""
+    """Verify legacy Paystack `x-paystack-signature` HMAC-SHA512 digest."""
     if not signature or not secret:
         return False
     computed = hmac.new(secret.encode("utf-8"), payload, hashlib.sha512).hexdigest()
     return hmac.compare_digest(computed, signature.strip())
+
+
+def verify_paystack_v2_signature(
+    payload: bytes,
+    signature_header: str,
+    webhook_secret: str,
+    *,
+    tolerance_seconds: int = 300,
+    now: float | None = None,
+) -> bool:
+    """Verify Paystack v2 `Paystack-Signature` (`t=<ts>,v1=<key_id>:<hmac_sha512>`)."""
+    if not signature_header or not webhook_secret:
+        return False
+
+    timestamp_str: str | None = None
+    v1_signatures: list[str] = []
+    for raw_part in signature_header.split(","):
+        part = raw_part.strip()
+        if part.startswith("t="):
+            timestamp_str = part[2:].strip()
+        elif part.startswith("v1="):
+            val = part[3:].strip()
+            sig_hex = val.split(":", 1)[1].strip() if ":" in val else val
+            if sig_hex:
+                v1_signatures.append(sig_hex)
+
+    if not timestamp_str or not v1_signatures:
+        return False
+
+    try:
+        timestamp = int(timestamp_str)
+    except ValueError:
+        return False
+
+    current_time = time.time() if now is None else now
+    if abs(current_time - timestamp) > tolerance_seconds:
+        return False
+
+    signed_payload = f"{timestamp_str}.".encode() + payload
+    computed = hmac.new(
+        webhook_secret.encode("utf-8"),
+        signed_payload,
+        hashlib.sha512,
+    ).hexdigest()
+
+    return any(hmac.compare_digest(computed, candidate) for candidate in v1_signatures)
 
 
 class PaystackWebhookEvent(TypedDict):
@@ -210,6 +266,10 @@ class PaymentGateway(Protocol):
         amount_kobo: int | None = None,
     ) -> GatewayRefundResult:
         """Refund a paid transaction."""
+        ...
+
+    async def verify_transaction(self, reference: str) -> GatewayVerifyResult:
+        """Actively verify a transaction's status and amount with the payment gateway."""
         ...
 
 
@@ -444,6 +504,21 @@ class PaystackGateway:
             status_str = data["status"]
         return GatewayRefundResult(reference=transaction_reference, status=status_str)
 
+    async def verify_transaction(self, reference: str) -> GatewayVerifyResult:
+        encoded_ref = quote(reference, safe="")
+        data = await self._request("GET", f"/transaction/verify/{encoded_ref}")
+        if not isinstance(data, dict):
+            raise ExternalServiceError(detail="Payment gateway did not return verification data.")
+        status_val = data.get("status")
+        amount_val = data.get("amount")
+        gateway_id = data.get("id")
+        return GatewayVerifyResult(
+            reference=str(data.get("reference") or reference),
+            status=status_val.lower() if isinstance(status_val, str) else "pending",
+            amount_kobo=amount_val if isinstance(amount_val, int) else 0,
+            gateway_reference=str(gateway_id) if gateway_id is not None else None,
+        )
+
 
 _MOCK_BANKS: tuple[BankInfo, ...] = (
     BankInfo(name="Access Bank", code="044", slug="access-bank"),
@@ -460,11 +535,17 @@ _MOCK_BANKS: tuple[BankInfo, ...] = (
 class MockPaymentGateway:
     """Deterministic in-memory PaymentGateway for offline tests and local dev."""
 
-    def __init__(self, *, fail_transfers: bool = False) -> None:
+    def __init__(
+        self,
+        *,
+        fail_transfers: bool = False,
+        verified_results: dict[str, GatewayVerifyResult] | None = None,
+    ) -> None:
         self.initialized: list[dict[str, object]] = []
         self.transfers: list[dict[str, object]] = []
         self.refunds: list[dict[str, object]] = []
         self.fail_transfers = fail_transfers
+        self.verified_results: dict[str, GatewayVerifyResult] = dict(verified_results or {})
 
     async def list_banks(self) -> list[BankInfo]:
         return list(_MOCK_BANKS)
@@ -559,15 +640,20 @@ class MockPaymentGateway:
         )
         return GatewayRefundResult(reference=transaction_reference, status="pending")
 
+    async def verify_transaction(self, reference: str) -> GatewayVerifyResult:
+        if reference in self.verified_results:
+            return self.verified_results[reference]
+        return GatewayVerifyResult(reference=reference, status="pending", amount_kobo=0)
+
 
 def get_payment_gateway(settings: Settings | None = None) -> PaymentGateway:
-    """Factory selecting MockPaymentGateway in dev/test or PaystackGateway when configured."""
+    """Factory selecting MockPaymentGateway or PaystackGateway via PAYMENT_PROVIDER."""
     app_settings = settings or get_settings()
     key = app_settings.PAYSTACK_SECRET_KEY.strip()
     is_placeholder = not key or "CHANGE_ME" in key
-    if app_settings.ENVIRONMENT in ("development", "test") or is_placeholder:
-        return MockPaymentGateway()
-    return PaystackGateway(
-        secret_key=key,
-        base_url=str(app_settings.PAYSTACK_BASE_URL),
-    )
+    if app_settings.PAYMENT_PROVIDER == "paystack" and not is_placeholder:
+        return PaystackGateway(
+            secret_key=key,
+            base_url=str(app_settings.PAYSTACK_BASE_URL),
+        )
+    return MockPaymentGateway()

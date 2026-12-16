@@ -3,9 +3,11 @@
 import uuid
 from typing import Annotated
 
+import redis.asyncio as aioredis
 from app.core.config import Settings, get_settings
 from app.core.exceptions import InvalidTokenError
 from app.core.security import TokenPayload, get_current_user
+from app.db.redis import get_redis
 from app.db.session import get_db
 from app.modules.payments.gateway import PaymentGateway, get_payment_gateway
 from app.modules.payments.schemas import (
@@ -31,12 +33,16 @@ def _get_service(
     db: Annotated[AsyncSession, Depends(get_db)],
     settings: Annotated[Settings, Depends(get_settings)],
     gateway: Annotated[PaymentGateway, Depends(_get_gateway)],
+    redis: Annotated[aioredis.Redis, Depends(get_redis)],
 ) -> PaymentService:
     return PaymentService(
         db=db,
         gateway=gateway,
         paystack_secret_key=settings.PAYSTACK_SECRET_KEY,
+        paystack_webhook_secret=settings.PAYSTACK_WEBHOOK_SECRET,
         commission_rate=settings.COMMISSION_RATE,
+        redis=redis,
+        banks_cache_ttl_seconds=settings.PAYSTACK_BANKS_CACHE_TTL_SECONDS,
     )
 
 
@@ -74,12 +80,14 @@ async def paystack_webhook(
     request: Request,
     service: Annotated[PaymentService, Depends(_get_service)],
     x_paystack_signature: Annotated[str, Header()] = "",
+    paystack_signature: Annotated[str, Header()] = "",
 ) -> WebhookAckResponse:
-    """Receive and verify Paystack webhook notifications."""
+    """Receive and verify Paystack webhook notifications (v2 and legacy headers)."""
     raw_body = await request.body()
     return await service.handle_paystack_webhook(
         raw_body=raw_body,
         signature=x_paystack_signature,
+        v2_signature=paystack_signature,
     )
 
 

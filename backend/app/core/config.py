@@ -55,8 +55,10 @@ class Settings(BaseSettings):
     # ── Paystack ──────────────────────────────────────────────────────────────
     PAYMENT_PROVIDER: Literal["mock", "paystack"] = "mock"
     PAYSTACK_SECRET_KEY: str
-    PAYSTACK_PUBLIC_KEY: str
+    PAYSTACK_PUBLIC_KEY: str | None = None
+    PAYSTACK_WEBHOOK_SECRET: str | None = None
     PAYSTACK_BASE_URL: AnyHttpUrl = AnyHttpUrl("https://api.paystack.co")
+    PAYSTACK_BANKS_CACHE_TTL_SECONDS: int = Field(default=86_400, ge=60)
 
     # ── AWS S3 / Object Storage ───────────────────────────────────────────────
     STORAGE_PROVIDER: Literal["s3", "local", "memory"] = "local"
@@ -139,6 +141,8 @@ class Settings(BaseSettings):
         "TWILIO_FROM_NUMBER",
         "TWILIO_VERIFY_SERVICE_SID",
         "GOOGLE_MAPS_API_KEY",
+        "PAYSTACK_PUBLIC_KEY",
+        "PAYSTACK_WEBHOOK_SECRET",
         mode="before",
     )
     @classmethod

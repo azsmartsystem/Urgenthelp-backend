@@ -76,6 +76,7 @@ class InitiatePaymentResponse(AppBaseModel):
     currency: str
     status: PaymentStatus
     authorization_url: str
+    access_code: str | None = None
     amount_kobo: int
     customer_fee_kobo: int
     total_charged_kobo: int
