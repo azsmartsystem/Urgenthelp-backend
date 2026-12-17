@@ -1251,3 +1251,67 @@ async def test_dual_role_counterparty_role_derived_from_booking() -> None:
     assert roles_by_id[booker.id] == "customer"
     assert roles_by_id[assigned_helper.id] == "helper"
     await redis.aclose()
+
+
+def test_is_conversation_archived_respects_7_day_window() -> None:
+    customer = _make_user(role="customer")
+    helper = _make_user(role="helper")
+    category = _make_category()
+    now = datetime(2026, 12, 17, 12, 0, tzinfo=UTC)
+
+    for status in ("accepted", "en_route", "in_progress", "disputed"):
+        active = _make_booking(
+            customer,
+            helper,
+            category,
+            status=status,
+            updated_at=now - timedelta(days=30),
+        )
+        assert MessagingService.is_conversation_archived(active, now=now) is False
+
+    completed_6d = _make_booking(
+        customer,
+        helper,
+        category,
+        status="completed",
+        completed_at=now - timedelta(days=6),
+    )
+    assert MessagingService.is_conversation_archived(completed_6d, now=now) is False
+
+    completed_8d = _make_booking(
+        customer,
+        helper,
+        category,
+        status="completed",
+        completed_at=now - timedelta(days=8),
+        updated_at=now,
+    )
+    assert MessagingService.is_conversation_archived(completed_8d, now=now) is True
+
+    completed_null_fallback = _make_booking(
+        customer,
+        helper,
+        category,
+        status="completed",
+        completed_at=None,
+        updated_at=now - timedelta(days=8),
+    )
+    assert MessagingService.is_conversation_archived(completed_null_fallback, now=now) is True
+
+    cancelled_6d = _make_booking(
+        customer,
+        helper,
+        category,
+        status="cancelled",
+        updated_at=now - timedelta(days=6),
+    )
+    assert MessagingService.is_conversation_archived(cancelled_6d, now=now) is False
+
+    cancelled_8d = _make_booking(
+        customer,
+        helper,
+        category,
+        status="cancelled",
+        updated_at=now - timedelta(days=8),
+    )
+    assert MessagingService.is_conversation_archived(cancelled_8d, now=now) is True

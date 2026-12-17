@@ -60,6 +60,7 @@ class ConversationSummaryResponse(AppBaseModel):
     last_message: MessageResponse | None = None
     unread_count: int = 0
     is_writable: bool
+    is_archived: bool = False
     read_only_after: Annotated[datetime | None, Strict(False)] = None
     call_enabled: bool = False
     last_message_at: Annotated[datetime | None, Strict(False)] = None

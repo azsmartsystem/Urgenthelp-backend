@@ -205,12 +205,14 @@ async def list_conversations(
     service: Annotated[MessagingService, Depends(_get_service)],
     page: Annotated[int, Query(ge=1)] = 1,
     page_size: Annotated[int, Query(ge=1, le=50)] = 20,
+    include_archived: Annotated[bool, Query()] = False,
 ) -> PaginatedConversationsResponse:
     """List the authenticated user's booking conversations ordered by most recent activity."""
     return await service.list_conversations(
         user_id=_parse_user_id(current_user),
         page=page,
         page_size=page_size,
+        include_archived=include_archived,
     )
 
 

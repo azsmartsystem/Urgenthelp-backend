@@ -711,3 +711,45 @@ async def test_completed_24h_grace_window_and_cancelled_booking_lock(
         await ws_ro.send_json({"type": "typing", "is_typing": True})
         ro_err = await ws_ro.receive_until(lambda f: f.get("type") == "error")
         assert ro_err["code"] == "MESSAGING_CONVERSATION_READ_ONLY"
+
+    # 7-day inbox auto-archive: completed > 7 days ago is hidden from default inbox,
+    # returned with is_archived=True when include_archived=true, and still readable directly.
+    booking_row.completed_at = now - timedelta(days=8)
+    await db.commit()
+
+    inbox_default = await client.get("/api/v1/messages/conversations", headers=cust_headers)
+    assert inbox_default.status_code == 200
+    assert inbox_default.json()["total"] == 0
+    assert inbox_default.json()["items"] == []
+
+    inbox_archived = await client.get(
+        "/api/v1/messages/conversations?include_archived=true", headers=cust_headers
+    )
+    assert inbox_archived.status_code == 200
+    assert inbox_archived.json()["total"] == 1
+    assert inbox_archived.json()["items"][0]["booking_id"] == booking_id
+    assert inbox_archived.json()["items"][0]["is_archived"] is True
+
+    # Messages persist in DB and remain readable from Booking Detail after archival
+    hist_archived = await client.get(f"/api/v1/messages/{booking_id}", headers=cust_headers)
+    assert hist_archived.status_code == 200
+    assert hist_archived.json()["is_writable"] is False
+    assert hist_archived.json()["total"] == 1
+
+    # Same for cancelled booking > 7 days ago
+    cancel_row = (
+        await db.execute(select(Booking).where(Booking.id == uuid.UUID(cancel_booking_id)))
+    ).scalar_one()
+    cancel_row.updated_at = now - timedelta(days=8)
+    await db.commit()
+
+    cancel_inbox_default = await client.get("/api/v1/messages/conversations", headers=cust2_headers)
+    assert cancel_inbox_default.status_code == 200
+    assert cancel_inbox_default.json()["total"] == 0
+
+    cancel_inbox_archived = await client.get(
+        "/api/v1/messages/conversations?include_archived=true", headers=cust2_headers
+    )
+    assert cancel_inbox_archived.status_code == 200
+    assert cancel_inbox_archived.json()["total"] == 1
+    assert cancel_inbox_archived.json()["items"][0]["is_archived"] is True

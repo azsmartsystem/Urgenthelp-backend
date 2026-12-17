@@ -46,7 +46,7 @@ from app.modules.messaging.schemas import (
     WsTicketResponse,
 )
 from app.modules.users.model import User
-from sqlalchemy import func, or_, select, update
+from sqlalchemy import ColumnElement, and_, func, or_, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
@@ -55,6 +55,7 @@ logger = structlog.get_logger(__name__)
 
 WS_TICKET_TTL_SECONDS: int = 30
 COMPLETED_GRACE_HOURS: int = 24
+INBOX_ARCHIVE_AFTER_DAYS: int = 7
 MAX_CHAT_IMAGE_BYTES: int = 5 * 1024 * 1024  # 5 MiB
 DEFAULT_PRESIGNED_URL_TTL_SECONDS: int = 900  # 15 minutes
 
@@ -401,22 +402,59 @@ class MessagingService:
 
     # ─── Inbox & History ──────────────────────────────────────────────────────
 
+    @staticmethod
+    def is_conversation_archived(
+        booking: Booking,
+        *,
+        now: datetime | None = None,
+    ) -> bool:
+        """Return True when a closed booking has passed the 7-day inbox visibility window."""
+        current_time = ensure_utc(now) if now is not None else datetime.now(UTC)
+        cutoff = current_time - timedelta(days=INBOX_ARCHIVE_AFTER_DAYS)
+        if booking.status == "completed":
+            anchor = (
+                ensure_utc(booking.completed_at)
+                if booking.completed_at is not None
+                else ensure_utc(booking.updated_at)
+            )
+            return anchor < cutoff
+        if booking.status == "cancelled":
+            return ensure_utc(booking.updated_at) < cutoff
+        return False
+
     async def list_conversations(
         self,
         user_id: uuid.UUID,
         *,
         page: int = 1,
         page_size: int = 20,
+        include_archived: bool = False,
     ) -> PaginatedConversationsResponse:
         """List paginated booking conversations for the authenticated caller."""
         await self._get_active_user(user_id)
 
+        now = datetime.now(UTC)
         ownership_filter = or_(Booking.customer_id == user_id, Booking.helper_id == user_id)
-        base_filters = (
+        base_filters: list[ColumnElement[bool]] = [
             ownership_filter,
             Booking.helper_id.is_not(None),
             Booking.status.not_in(UNAVAILABLE_BOOKING_STATUSES),
-        )
+        ]
+        if not include_archived:
+            archive_cutoff = now - timedelta(days=INBOX_ARCHIVE_AFTER_DAYS)
+            base_filters.append(
+                or_(
+                    Booking.status.not_in(("completed", "cancelled")),
+                    and_(
+                        Booking.status == "completed",
+                        func.coalesce(Booking.completed_at, Booking.updated_at) >= archive_cutoff,
+                    ),
+                    and_(
+                        Booking.status == "cancelled",
+                        Booking.updated_at >= archive_cutoff,
+                    ),
+                )
+            )
 
         count_res = await self._db.execute(
             select(func.count(Conversation.id))
@@ -499,7 +537,6 @@ class MessagingService:
                 counterparty_users[conv.id] = counterparty
 
         online_ids = await self.get_online_user_ids(u.id for u in counterparty_users.values())
-        now = datetime.now(UTC)
 
         items: list[ConversationSummaryResponse] = []
         for conv in conversations:
@@ -534,6 +571,7 @@ class MessagingService:
                     last_message=last_msg_dto,
                     unread_count=unread_by_conv.get(conv.id, 0),
                     is_writable=is_writable,
+                    is_archived=self.is_conversation_archived(booking, now=now),
                     read_only_after=read_only_after,
                     call_enabled=False,
                     last_message_at=conv.last_message_at,
