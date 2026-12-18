@@ -45,6 +45,7 @@ from app.modules.bookings.schemas import (
 from app.modules.categories.model import ServiceCategory
 from app.modules.helpers.model import HelperCategory, HelperProfile
 from app.modules.notifications.push import PushProvider
+from app.modules.notifications.service import NotificationService
 from app.modules.payments.model import Payment
 from app.modules.payments.service import PaymentService
 from app.modules.tracking.service import TrackingLifecycleHook
@@ -111,12 +112,14 @@ class BookingService:
         conflict_buffer_minutes: int = DEFAULT_CONFLICT_BUFFER_MINUTES,
         payment_service: PaymentService | None = None,
         tracking_lifecycle: TrackingLifecycleHook | None = None,
+        notification_service: NotificationService | None = None,
     ) -> None:
         self._db = db
         self._push = push_provider
         self._conflict_buffer_minutes = conflict_buffer_minutes
         self._payment_service = payment_service
         self._tracking_lifecycle = tracking_lifecycle
+        self._notification_service = notification_service
 
     # ─── Helpers ──────────────────────────────────────────────────────────────
 
@@ -281,11 +284,40 @@ class BookingService:
             updated_at=booking.updated_at,
         )
 
+    async def _dispatch_user_notification(
+        self,
+        *,
+        user_id: uuid.UUID,
+        event_type: str,
+        title: str,
+        body: str,
+        data: dict[str, str],
+        legacy_token: str | None = None,
+    ) -> None:
+        if self._notification_service is not None:
+            await self._notification_service.notify_user(
+                user_id=user_id,
+                event_type=event_type,
+                title=title,
+                body=body,
+                data=data,
+                commit=True,
+            )
+            return
+        if legacy_token is not None:
+            await self._push.send_push(
+                token=legacy_token,
+                title=title,
+                body=body,
+                data=data,
+            )
+
     async def _notify_helper_offer(self, booking: Booking, helper_id: uuid.UUID) -> None:
         category_label = booking.category.name
         try:
-            await self._push.send_push(
-                token=f"helper:{helper_id}",
+            await self._dispatch_user_notification(
+                user_id=helper_id,
+                event_type="booking.offer",
                 title="New UrgentHelp Job Offer",
                 body=f"New {booking.urgency} {category_label} request near {booking.address}.",
                 data={
@@ -293,6 +325,7 @@ class BookingService:
                     "booking_id": str(booking.id),
                     "urgency": booking.urgency,
                 },
+                legacy_token=f"helper:{helper_id}",
             )
         except Exception as exc:
             logger.warning(
@@ -302,11 +335,100 @@ class BookingService:
                 error=str(exc),
             )
 
+    async def _notify_customer_booking_matched(
+        self,
+        booking: Booking,
+        notified_count: int,
+    ) -> None:
+        if self._notification_service is None:
+            return
+        category_label = booking.category.name
+        try:
+            await self._notification_service.notify_user(
+                user_id=booking.customer_id,
+                event_type="booking.matched",
+                title="Helpers Matched",
+                body=(
+                    f"We sent your {category_label} request to {notified_count} nearby "
+                    f"helper{'s' if notified_count != 1 else ''}."
+                ),
+                data={
+                    "event": "booking.matched",
+                    "booking_id": str(booking.id),
+                    "notified_count": str(notified_count),
+                },
+                commit=True,
+            )
+        except Exception as exc:
+            logger.warning(
+                "booking_matched_notification_failed",
+                booking_id=str(booking.id),
+                customer_id=str(booking.customer_id),
+                error=str(exc),
+            )
+
+    async def _notify_customer_booking_accepted(
+        self,
+        booking: Booking,
+        helper_id: uuid.UUID,
+    ) -> None:
+        if self._notification_service is None:
+            return
+        category_label = booking.category.name
+        try:
+            await self._notification_service.notify_user(
+                user_id=booking.customer_id,
+                event_type="booking.accepted",
+                title="Helper Accepted Your Booking",
+                body=f"A helper accepted your {category_label} request near {booking.address}.",
+                data={
+                    "event": "booking.accepted",
+                    "booking_id": str(booking.id),
+                    "helper_id": str(helper_id),
+                },
+                commit=True,
+            )
+        except Exception as exc:
+            logger.warning(
+                "booking_accepted_notification_failed",
+                booking_id=str(booking.id),
+                customer_id=str(booking.customer_id),
+                error=str(exc),
+            )
+
+    async def _notify_customer_booking_completed(self, booking: Booking) -> None:
+        if self._notification_service is None:
+            return
+        category_label = booking.category.name
+        try:
+            await self._notification_service.notify_user(
+                user_id=booking.customer_id,
+                event_type="booking.completed",
+                title="Booking Completed",
+                body=(
+                    f"Your {category_label} booking is complete. "
+                    "Please rate your helper within 14 days."
+                ),
+                data={
+                    "event": "booking.completed",
+                    "booking_id": str(booking.id),
+                },
+                commit=True,
+            )
+        except Exception as exc:
+            logger.warning(
+                "booking_completed_notification_failed",
+                booking_id=str(booking.id),
+                customer_id=str(booking.customer_id),
+                error=str(exc),
+            )
+
     async def _notify_helper_rescheduled(self, booking: Booking, helper_id: uuid.UUID) -> None:
         category_label = booking.category.name
         try:
-            await self._push.send_push(
-                token=f"helper:{helper_id}",
+            await self._dispatch_user_notification(
+                user_id=helper_id,
+                event_type="booking.offer",
                 title="Booking Rescheduled by Customer",
                 body=(
                     f"The {category_label} booking near {booking.address} "
@@ -316,6 +438,7 @@ class BookingService:
                     "event": "booking.rescheduled",
                     "booking_id": str(booking.id),
                 },
+                legacy_token=f"helper:{helper_id}",
             )
         except Exception as exc:
             logger.warning(
@@ -333,8 +456,9 @@ class BookingService:
     ) -> None:
         category_label = booking.category.name
         try:
-            await self._push.send_push(
-                token=f"customer:{booking.customer_id}",
+            await self._dispatch_user_notification(
+                user_id=booking.customer_id,
+                event_type="booking.counter_offer",
                 title="New Price Counter-Offer",
                 body=(
                     f"A helper proposed NGN {proposed_price:,.0f} for your "
@@ -346,6 +470,7 @@ class BookingService:
                     "helper_id": str(helper_id),
                     "proposed_price": str(proposed_price),
                 },
+                legacy_token=f"customer:{booking.customer_id}",
             )
         except Exception as exc:
             logger.warning(
@@ -363,8 +488,9 @@ class BookingService:
     ) -> None:
         category_label = booking.category.name
         try:
-            await self._push.send_push(
-                token=f"helper:{helper_id}",
+            await self._dispatch_user_notification(
+                user_id=helper_id,
+                event_type="booking.accepted",
                 title="Counter-Offer Accepted",
                 body=(
                     f"Customer accepted your NGN {agreed_price:,.0f} offer for the "
@@ -375,6 +501,7 @@ class BookingService:
                     "booking_id": str(booking.id),
                     "agreed_price": str(agreed_price),
                 },
+                legacy_token=f"helper:{helper_id}",
             )
         except Exception as exc:
             logger.warning(
@@ -677,6 +804,7 @@ class BookingService:
 
         for offer in created_or_updated:
             await self._notify_helper_offer(booking, offer.helper_id)
+        await self._notify_customer_booking_matched(booking, len(created_or_updated))
 
         logger.info(
             "booking_matched",
@@ -877,6 +1005,7 @@ class BookingService:
             ) from exc
 
         await self._db.refresh(booking)
+        await self._notify_customer_booking_accepted(booking, helper_id)
         logger.info(
             "booking_accepted",
             booking_id=str(booking.id),
@@ -1247,6 +1376,7 @@ class BookingService:
         if self._payment_service is not None:
             await self._payment_service.trigger_booking_payout(booking)
         await self._db.refresh(booking)
+        await self._notify_customer_booking_completed(booking)
 
         logger.info("booking_completed", booking_id=str(booking.id), helper_id=str(helper_id))
         return self._to_booking_response(booking)

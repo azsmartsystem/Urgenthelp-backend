@@ -432,6 +432,58 @@ class TransactionalOptOutError(UrgentHelpError):
     status_code: int = status.HTTP_409_CONFLICT
 
 
+@dataclass
+class NotificationNotFoundError(UrgentHelpError):
+    code: str = "NOTIFICATION_NOT_FOUND"
+    detail: str = "Notification not found."
+    status_code: int = status.HTTP_404_NOT_FOUND
+
+
+@dataclass
+class InvalidNotificationStreamTicketError(UrgentHelpError):
+    code: str = "NOTIFICATION_INVALID_STREAM_TICKET"
+    detail: str = "Notification stream ticket is invalid or has expired."
+    status_code: int = status.HTTP_401_UNAUTHORIZED
+
+
+@dataclass
+class PushTokenNotFoundError(UrgentHelpError):
+    code: str = "PUSH_TOKEN_NOT_FOUND"
+    detail: str = "Push token not found for this user."
+    status_code: int = status.HTTP_404_NOT_FOUND
+
+
+# ─── Reviews ──────────────────────────────────────────────────────────────────
+
+
+@dataclass
+class ReviewNotAllowedError(UrgentHelpError):
+    code: str = "REVIEW_NOT_ALLOWED"
+    detail: str = "Only the booking customer can review the assigned helper."
+    status_code: int = status.HTTP_403_FORBIDDEN
+
+
+@dataclass
+class ReviewBookingNotCompletedError(UrgentHelpError):
+    code: str = "REVIEW_BOOKING_NOT_COMPLETED"
+    detail: str = "A booking can only be reviewed after it is completed."
+    status_code: int = status.HTTP_409_CONFLICT
+
+
+@dataclass
+class ReviewAlreadyExistsError(UrgentHelpError):
+    code: str = "REVIEW_ALREADY_EXISTS"
+    detail: str = "You have already submitted a review for this booking."
+    status_code: int = status.HTTP_409_CONFLICT
+
+
+@dataclass
+class ReviewWindowExpiredError(UrgentHelpError):
+    code: str = "REVIEW_WINDOW_EXPIRED"
+    detail: str = "The review window for this booking has expired."
+    status_code: int = status.HTTP_409_CONFLICT
+
+
 # ─── Geocoding ────────────────────────────────────────────────────────────────
 
 

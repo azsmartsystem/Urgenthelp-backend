@@ -1,6 +1,7 @@
-"""Pre-dispatch notification delivery protocols and M1 InlineDispatcher."""
+"""Pre-dispatch notification delivery protocols and InlineDispatcher."""
 
 import uuid
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from typing import Protocol
 
@@ -14,8 +15,10 @@ from app.core.exceptions import (
     UrgentHelpError,
 )
 from app.core.validators import CanonicalPhone
+from app.db.session import AsyncSessionLocal
 from app.modules.notifications.email import EmailProvider
-from app.modules.notifications.push import PushProvider
+from app.modules.notifications.model import PushToken
+from app.modules.notifications.push import PushProvider, UnregisteredPushTokenError
 from app.modules.notifications.registry import (
     NON_OPT_OUT_CLASSES,
     EventClass,
@@ -24,8 +27,34 @@ from app.modules.notifications.registry import (
 from app.modules.notifications.schemas import DeliveryResult, NotificationContent
 from app.modules.notifications.sms import SMSProvider
 from fastapi import BackgroundTasks
+from sqlalchemy import func, update
 
 logger = structlog.get_logger(__name__)
+
+UnregisteredTokenCallback = Callable[[str], Awaitable[None]]
+
+
+async def deactivate_push_token_standalone(token: str) -> None:
+    """Deactivate an unregistered FCM token using a fresh short-lived DB session.
+
+    Safe to call from FastAPI BackgroundTasks after the request session closes.
+    """
+    try:
+        async with AsyncSessionLocal() as session:
+            stmt = (
+                update(PushToken)
+                .where(PushToken.token == token, PushToken.is_active.is_(True))
+                .values(is_active=False, updated_at=func.now())
+            )
+            await session.execute(stmt)
+            await session.commit()
+        logger.info("push_token_deactivated", token=mask_recipient("push", token))
+    except Exception as exc:
+        logger.warning(
+            "push_token_deactivation_failed",
+            token=mask_recipient("push", token),
+            error=str(exc),
+        )
 
 
 def mask_email(email: str) -> str:
@@ -70,7 +99,7 @@ class NotificationDispatcher(Protocol):
 
 
 class InlineDispatcher:
-    """M1 dispatcher: inline await for critical events, BackgroundTasks for preferential."""
+    """Dispatcher: inline await for critical events, BackgroundTasks for preferential."""
 
     def __init__(
         self,
@@ -78,11 +107,25 @@ class InlineDispatcher:
         email_provider: EmailProvider,
         push_provider: PushProvider,
         background_tasks: BackgroundTasks | None = None,
+        on_unregistered_token: UnregisteredTokenCallback | None = None,
     ) -> None:
         self._sms_provider = sms_provider
         self._email_provider = email_provider
         self._push_provider = push_provider
         self._background_tasks = background_tasks
+        self._on_unregistered_token = on_unregistered_token
+
+    async def _handle_unregistered_token(self, token: str) -> None:
+        if self._on_unregistered_token is None:
+            return
+        try:
+            await self._on_unregistered_token(token)
+        except Exception as exc:
+            logger.warning(
+                "unregistered_token_callback_failed",
+                token=mask_recipient("push", token),
+                error=str(exc),
+            )
 
     async def dispatch(self, payload: DispatchPayload) -> DeliveryResult:
         """Dispatch payload inline or via FastAPI BackgroundTasks depending on event class."""
@@ -109,6 +152,18 @@ class InlineDispatcher:
         masked_recipient = mask_recipient(payload.channel, payload.recipient)
         try:
             await self._send_via_provider(payload)
+        except UnregisteredPushTokenError as exc:
+            await self._handle_unregistered_token(payload.recipient)
+            logger.warning(
+                "notification_inline_unregistered_token",
+                status="failed",
+                user_id=str(payload.user_id),
+                channel=payload.channel,
+                event_type=payload.event_type,
+                recipient=masked_recipient,
+                error=str(exc),
+            )
+            raise
         except UrgentHelpError as exc:
             logger.error(
                 "notification_inline_failed",
@@ -149,6 +204,18 @@ class InlineDispatcher:
         masked_recipient = mask_recipient(payload.channel, payload.recipient)
         try:
             await self._send_via_provider(payload)
+        except UnregisteredPushTokenError as exc:
+            await self._handle_unregistered_token(payload.recipient)
+            logger.warning(
+                "push_token_unregistered",
+                status="failed",
+                user_id=str(payload.user_id),
+                channel=payload.channel,
+                event_type=payload.event_type,
+                recipient=masked_recipient,
+                error=str(exc),
+            )
+            return False
         except Exception as exc:
             logger.error(
                 "notification_dispatch_failed",

@@ -888,6 +888,8 @@ def test_router_rest_and_websocket_frames_and_close_codes() -> None:
             _scalar_result(booking),  # ping -> verify_ws_access
             _scalar_result(booking),  # message.send -> _get_booking
             _scalar_result(conv),  # message.send -> _get_conversation_by_booking
+            _scalar_result(None),  # message.send -> notify_user push preference lookup
+            _scalars_result([]),  # message.send -> notify_user active push tokens lookup
             _scalar_result(booking),  # typing -> verify_ws_typing -> _get_booking
             _scalar_result(conv),  # typing -> verify_ws_typing -> _get_conversation_by_booking
             _scalar_result(cancelled_ro),  # typing on read-only -> _get_booking

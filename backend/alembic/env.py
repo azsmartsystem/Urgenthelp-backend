@@ -14,6 +14,7 @@ import app.modules.helpers.model
 import app.modules.messaging.model
 import app.modules.notifications.model
 import app.modules.payments.model
+import app.modules.reviews.model
 import app.modules.users.model  # noqa: F401
 from alembic import context
 from app.core.config import get_settings

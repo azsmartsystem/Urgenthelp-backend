@@ -1,11 +1,14 @@
-"""Pydantic DTOs for notification preferences and pre-dispatch delivery."""
+"""Pydantic DTOs for notification preferences, push tokens, in-app inbox, and SSE."""
 
+import uuid
+from datetime import datetime
 from typing import Literal
 
 from app.schemas.base import AppBaseModel
 from pydantic import ConfigDict, Field, field_validator
 
 DeliveryStatus = Literal["sent", "queued", "suppressed", "failed"]
+PushPlatform = Literal["web", "android", "ios"]
 
 
 class PreferenceItem(AppBaseModel):
@@ -57,3 +60,85 @@ class DeliveryResult(AppBaseModel):
 
     status: DeliveryStatus
     reason: str | None = None
+
+
+class RegisterPushTokenRequest(AppBaseModel):
+    """Register or refresh an FCM device token for web/android/ios."""
+
+    token: str = Field(min_length=10, max_length=512)
+    platform: PushPlatform = "web"
+
+    @field_validator("token")
+    @classmethod
+    def strip_and_validate_token(cls, v: str) -> str:
+        cleaned = v.strip()
+        if len(cleaned) < 10:
+            raise ValueError("Push token must be at least 10 non-whitespace characters.")
+        return cleaned
+
+
+class UnregisterPushTokenRequest(AppBaseModel):
+    """Deactivate an FCM device token (e.g. on logout)."""
+
+    token: str = Field(min_length=10, max_length=512)
+
+    @field_validator("token")
+    @classmethod
+    def strip_token(cls, v: str) -> str:
+        cleaned = v.strip()
+        if len(cleaned) < 10:
+            raise ValueError("Push token must be at least 10 non-whitespace characters.")
+        return cleaned
+
+
+class PushTokenResponse(AppBaseModel):
+    """Registered multi-device push token record."""
+
+    id: uuid.UUID
+    user_id: uuid.UUID
+    platform: PushPlatform
+    is_active: bool
+    last_seen_at: datetime
+    created_at: datetime
+
+
+class UnregisterPushTokenResponse(AppBaseModel):
+    """Confirmation returned when deactivating a push token."""
+
+    removed: bool
+
+
+class NotificationItemResponse(AppBaseModel):
+    """Persisted in-app notification returned in REST list and SSE events."""
+
+    id: uuid.UUID
+    user_id: uuid.UUID
+    event_type: str
+    title: str
+    body: str
+    data: dict[str, str] | None = None
+    read_at: datetime | None = None
+    created_at: datetime
+
+
+class PaginatedNotificationsResponse(AppBaseModel):
+    """Paginated user notifications inbox with unread badge count."""
+
+    items: list[NotificationItemResponse]
+    total: int
+    unread_count: int
+    page: int
+    page_size: int
+
+
+class MarkAllReadResponse(AppBaseModel):
+    """Count of notifications marked read in bulk."""
+
+    marked_count: int
+
+
+class NotificationStreamTicketResponse(AppBaseModel):
+    """Single-use short-lived ticket for authenticating SSE EventSource streams."""
+
+    ticket: str
+    expires_in_seconds: int

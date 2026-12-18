@@ -1,7 +1,7 @@
 """Unit tests for notification service and SMS providers (Termii, Twilio, Mock)."""
 
 import uuid
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import cast
 from unittest.mock import AsyncMock, MagicMock
 
@@ -555,7 +555,7 @@ def test_registry_constants_and_helpers() -> None:
     )
 
     assert VALID_CHANNELS == ("push", "email", "sms")
-    assert len(EVENT_REGISTRY) == 12
+    assert len(EVENT_REGISTRY) == 17
     assert len(DEFAULT_PREFERENCES) == len(VALID_CHANNELS) * len(EVENT_REGISTRY)
 
     for (channel, event_type), default_enabled in DEFAULT_PREFERENCES.items():
@@ -581,7 +581,7 @@ def test_registry_constants_and_helpers() -> None:
 async def test_mock_push_provider_and_masking(settings: Settings) -> None:
     from app.modules.notifications.push import MockPushProvider, get_push_provider
 
-    provider = get_push_provider(settings)
+    provider = get_push_provider(settings.model_copy(update={"PUSH_PROVIDER": "mock"}))
     assert isinstance(provider, MockPushProvider)
 
     await provider.send_push(
@@ -1636,3 +1636,529 @@ def test_get_sms_provider_twilio_with_api_key_without_auth_token(settings: Setti
     provider = get_sms_provider(s)
     assert isinstance(provider, TwilioSMSProvider)
     assert provider._auth == ("SK123", "secret123")
+
+
+# ─── Week 7: Firebase FCM, Push Tokens, In-App Store, SSE & Triggers ──────────
+
+
+@pytest.mark.asyncio
+async def test_fcm_push_provider_success_and_error_mapping(
+    monkeypatch: pytest.MonkeyPatch,
+    settings: Settings,
+) -> None:
+    from app.core.exceptions import PushDispatchError
+    from app.modules.notifications.push import (
+        FCMPushProvider,
+        UnregisteredPushTokenError,
+        get_push_provider,
+    )
+    from firebase_admin import exceptions as firebase_exceptions
+    from firebase_admin import messaging as firebase_messaging
+
+    with pytest.raises(PushDispatchError):
+        FCMPushProvider(credentials_path="   ")
+
+    fake_app = object()
+    monkeypatch.setattr(
+        "app.modules.notifications.push._get_or_init_firebase_app",
+        lambda _path: fake_app,
+    )
+
+    captured: list[tuple[object, bool, object]] = []
+
+    def fake_send(msg: object, dry_run: bool = False, app: object = None) -> str:
+        captured.append((msg, dry_run, app))
+        return "projects/test/messages/123"
+
+    monkeypatch.setattr(firebase_messaging, "send", fake_send)
+
+    fcm_settings = settings.model_copy(
+        update={"PUSH_PROVIDER": "fcm", "FIREBASE_CREDENTIALS_JSON": "/tmp/fake-sa.json"}
+    )
+    provider = get_push_provider(fcm_settings)
+    assert isinstance(provider, FCMPushProvider)
+
+    await provider.send_push(
+        token="fcm_token_abcdef123456",
+        title="Job Offer",
+        body="New urgent plumbing job",
+        data={"booking_id": "abc"},
+    )
+    assert len(captured) == 1
+    assert captured[0][1] is False
+    assert captured[0][2] is fake_app
+
+    # UnregisteredError -> UnregisteredPushTokenError
+    def raise_unregistered(*_args: object, **_kwargs: object) -> str:
+        raise firebase_messaging.UnregisteredError("Requested entity was not found.")
+
+    monkeypatch.setattr(firebase_messaging, "send", raise_unregistered)
+    with pytest.raises(UnregisteredPushTokenError):
+        await provider.send_push(token="fcm_token_dead_12345", title="T", body="B")
+
+    # SenderIdMismatchError -> UnregisteredPushTokenError
+    def raise_mismatch(*_args: object, **_kwargs: object) -> str:
+        raise firebase_messaging.SenderIdMismatchError("Mismatched sender")
+
+    monkeypatch.setattr(firebase_messaging, "send", raise_mismatch)
+    with pytest.raises(UnregisteredPushTokenError):
+        await provider.send_push(token="fcm_token_mismatch_12", title="T", body="B")
+
+    # Generic FirebaseError -> PushDispatchError
+    def raise_generic(*_args: object, **_kwargs: object) -> str:
+        raise firebase_exceptions.InternalError("FCM internal 500")
+
+    monkeypatch.setattr(firebase_messaging, "send", raise_generic)
+    with pytest.raises(PushDispatchError):
+        await provider.send_push(token="fcm_token_err_123456", title="T", body="B")
+
+
+@pytest.mark.asyncio
+async def test_inline_dispatcher_prunes_unregistered_push_token() -> None:
+    from app.modules.notifications.dispatcher import DispatchPayload, InlineDispatcher
+    from app.modules.notifications.push import UnregisteredPushTokenError
+    from app.modules.notifications.registry import EventClass
+    from app.modules.notifications.schemas import NotificationContent
+    from fastapi import BackgroundTasks
+
+    class DeadTokenPushProvider:
+        async def send_push(
+            self,
+            token: str,
+            title: str,
+            body: str,
+            data: dict[str, str] | None = None,
+        ) -> None:
+            raise UnregisteredPushTokenError(context={"token": token})
+
+    pruned: list[str] = []
+
+    async def on_unregistered(token: str) -> None:
+        pruned.append(token)
+
+    bg = BackgroundTasks()
+    dispatcher = InlineDispatcher(
+        sms_provider=MockSMSProvider(),
+        email_provider=MockEmailProvider(),
+        push_provider=DeadTokenPushProvider(),
+        background_tasks=bg,
+        on_unregistered_token=on_unregistered,
+    )
+
+    payload = DispatchPayload(
+        user_id=uuid.uuid4(),
+        channel="push",
+        event_type="booking.offer",
+        event_class=EventClass.PREFERENTIAL,
+        recipient="dead_fcm_token_999999",
+        content=NotificationContent(title="Offer", body="Job nearby"),
+    )
+    res = await dispatcher.dispatch(payload)
+    assert res.status == "queued"
+    await bg()
+    assert pruned == ["dead_fcm_token_999999"]
+
+    # Inline strict mode also invokes callback before re-raising
+    strict_payload = DispatchPayload(
+        user_id=uuid.uuid4(),
+        channel="push",
+        event_type="payment.received",
+        event_class=EventClass.TRANSACTIONAL,
+        recipient="dead_fcm_token_strict",
+        content=NotificationContent(title="Paid", body="Confirmed"),
+    )
+    with pytest.raises(UnregisteredPushTokenError):
+        await dispatcher.dispatch(strict_payload)
+    assert pruned == ["dead_fcm_token_999999", "dead_fcm_token_strict"]
+
+
+@pytest.mark.asyncio
+async def test_push_token_crud_and_in_app_inbox_methods() -> None:
+    from app.core.exceptions import NotificationNotFoundError
+    from app.modules.notifications.model import Notification, PushToken
+    from app.modules.notifications.schemas import (
+        RegisterPushTokenRequest,
+        UnregisterPushTokenRequest,
+    )
+
+    uid = uuid.uuid4()
+    now = datetime.now(UTC)
+    db = _make_mock_db()
+    db.get.return_value = _make_user(uid)
+
+    service = NotificationService(db=db)
+
+    # Register push token (upsert returning PushToken)
+    token_row = PushToken(
+        id=uuid.uuid4(),
+        user_id=uid,
+        token="fcm_web_token_1234567890",
+        platform="web",
+        is_active=True,
+        last_seen_at=now,
+        created_at=now,
+        updated_at=now,
+    )
+    upsert_result = MagicMock()
+    upsert_result.scalar_one.return_value = token_row
+    db.execute.return_value = upsert_result
+
+    reg = await service.register_push_token(
+        uid,
+        RegisterPushTokenRequest(token="fcm_web_token_1234567890", platform="web"),
+    )
+    assert reg.user_id == uid
+    assert reg.platform == "web"
+    assert reg.is_active is True
+    db.commit.assert_awaited()
+
+    # List push tokens
+    list_tokens_res = MagicMock()
+    list_tokens_res.scalars.return_value.all.return_value = [token_row]
+    db.execute.return_value = list_tokens_res
+    tokens = await service.list_push_tokens(uid)
+    assert len(tokens) == 1
+    assert tokens[0].id == token_row.id
+
+    # Unregister push token
+    from sqlalchemy import CursorResult
+
+    unreg_res = MagicMock(spec=CursorResult)
+    unreg_res.rowcount = 1
+    db.execute.return_value = unreg_res
+    unreg = await service.unregister_push_token(
+        uid,
+        UnregisterPushTokenRequest(token="fcm_web_token_1234567890"),
+    )
+    assert unreg.removed is True
+
+    # List notifications with unread_count
+    notif_row = Notification(
+        id=uuid.uuid4(),
+        user_id=uid,
+        event_type="booking.accepted",
+        title="Helper Accepted",
+        body="Your helper is confirmed.",
+        data={"booking_id": str(uuid.uuid4())},
+        read_at=None,
+        created_at=now,
+        updated_at=now,
+    )
+    unread_count_res = MagicMock()
+    unread_count_res.scalar_one.return_value = 3
+    total_res = MagicMock()
+    total_res.scalar_one.return_value = 3
+    items_res = MagicMock()
+    items_res.scalars.return_value.all.return_value = [notif_row]
+    db.execute.side_effect = [unread_count_res, total_res, items_res]
+
+    inbox = await service.list_notifications(uid, unread_only=True, page=1, page_size=10)
+    assert inbox.unread_count == 3
+    assert inbox.total == 3
+    assert len(inbox.items) == 1
+    assert inbox.items[0].event_type == "booking.accepted"
+
+    # Mark single notification read
+    db.execute.side_effect = None
+    db.execute.return_value = _scalar_one_or_none_result(notif_row)
+    marked = await service.mark_notification_read(uid, notif_row.id)
+    assert marked.read_at is not None
+
+    # Mark missing notification -> NotificationNotFoundError
+    db.execute.return_value = _scalar_one_or_none_result(None)
+    with pytest.raises(NotificationNotFoundError):
+        await service.mark_notification_read(uid, uuid.uuid4())
+
+    # Mark all read
+    mark_all_res = MagicMock(spec=CursorResult)
+    mark_all_res.rowcount = 5
+    db.execute.return_value = mark_all_res
+    bulk = await service.mark_all_read(uid)
+    assert bulk.marked_count == 5
+
+
+@pytest.mark.asyncio
+async def test_notify_user_persists_publishes_sse_and_fans_out_multi_device_push() -> None:
+    import asyncio
+    import json
+
+    import fakeredis.aioredis as fakeredis
+    from app.modules.notifications.push import MockPushProvider
+    from app.modules.notifications.stream import (
+        consume_stream_ticket,
+        issue_stream_ticket,
+        notification_event_generator,
+    )
+
+    uid = uuid.uuid4()
+    db = _make_mock_db()
+    redis_client = fakeredis.FakeRedis(decode_responses=False)
+    mock_push = MockPushProvider()
+
+    # 1. Preference enabled (None -> default True) + 2 active push tokens
+    pref_res = _scalar_one_or_none_result(None)
+    tokens_res = MagicMock()
+    tokens_res.scalars.return_value.all.return_value = [
+        "fcm_web_device_token_1111",
+        "fcm_ios_device_token_2222",
+    ]
+    db.execute.side_effect = [pref_res, tokens_res]
+
+    service = NotificationService(
+        push_provider=mock_push,
+        db=db,
+        redis_client=redis_client,
+    )
+
+    # Single-use SSE ticket
+    ticket, ttl = await issue_stream_ticket(redis_client, uid)
+    assert ttl == 30
+    resolved_uid = await consume_stream_ticket(redis_client, ticket)
+    assert resolved_uid == uid
+
+    # Second consume must fail
+    from app.core.exceptions import InvalidNotificationStreamTicketError
+
+    with pytest.raises(InvalidNotificationStreamTicketError):
+        await consume_stream_ticket(redis_client, ticket)
+
+    # Subscribe SSE generator and publish via notify_user
+    disconnected = False
+
+    async def is_disconnected() -> bool:
+        return disconnected
+
+    gen = notification_event_generator(
+        redis_client=redis_client,
+        user_id=uid,
+        is_disconnected=is_disconnected,
+        heartbeat_seconds=60.0,
+        poll_timeout_seconds=0.05,
+    )
+    first_chunk = await anext(gen)
+    assert first_chunk == ": connected\n\n"
+
+    persisted = await service.notify_user(
+        user_id=uid,
+        event_type="booking.accepted",
+        title="Helper Accepted",
+        body="A helper accepted your booking.",
+        data={"booking_id": "b-123"},
+        send_push=True,
+        commit=True,
+    )
+    assert persisted is not None
+    assert persisted.title == "Helper Accepted"
+    assert len(mock_push.sent_pushes) == 2
+    assert {p["token"] for p in mock_push.sent_pushes} == {
+        "fcm_web_device_token_1111",
+        "fcm_ios_device_token_2222",
+    }
+
+    sse_frame = await asyncio.wait_for(anext(gen), timeout=2.0)
+    assert "event: notification\n" in sse_frame
+    assert f"id: {persisted.id}\n" in sse_frame
+    data_line = next(line for line in sse_frame.splitlines() if line.startswith("data: "))
+    decoded = json.loads(data_line.removeprefix("data: "))
+    assert decoded["event_type"] == "booking.accepted"
+
+    disconnected = True
+    await gen.aclose()
+    await redis_client.aclose()
+
+
+@pytest.mark.asyncio
+async def test_notify_user_send_push_false_skips_push_for_online_chat() -> None:
+    from app.modules.notifications.push import MockPushProvider
+
+    uid = uuid.uuid4()
+    db = _make_mock_db()
+    mock_push = MockPushProvider()
+    service = NotificationService(push_provider=mock_push, db=db)
+
+    persisted = await service.notify_user(
+        user_id=uid,
+        event_type="message.received",
+        title="New Message",
+        body="On my way!",
+        send_push=False,
+        commit=True,
+    )
+    assert persisted is not None
+    assert mock_push.sent_pushes == []
+
+
+@pytest.mark.asyncio
+async def test_messaging_service_triggers_push_only_when_recipient_offline() -> None:
+    import fakeredis.aioredis as fakeredis
+    from app.modules.bookings.model import Booking
+    from app.modules.messaging.manager import presence_key, presence_set_key
+    from app.modules.messaging.service import MessagingService
+
+    customer_id = uuid.uuid4()
+    helper_id = uuid.uuid4()
+    booking_id = uuid.uuid4()
+    booking = Booking(
+        id=booking_id,
+        customer_id=customer_id,
+        helper_id=helper_id,
+        category_id=uuid.uuid4(),
+        status="accepted",
+        address="12 Admiralty Way, Lekki",
+        latitude=6.44,
+        longitude=3.47,
+    )
+
+    redis_client = fakeredis.FakeRedis(decode_responses=False)
+    notif_mock = MagicMock()
+    notif_mock.notify_user = AsyncMock()
+
+    service = MessagingService(
+        db=_make_mock_db(),
+        redis_client=redis_client,
+        notification_service=notif_mock,
+    )
+
+    # Recipient offline -> send_push=True
+    await service._notify_message_received(
+        booking=booking,
+        sender_id=customer_id,
+        message_id=uuid.uuid4(),
+        preview="Hello, are you close?",
+    )
+    notif_mock.notify_user.assert_awaited_once()
+    first_call_args = notif_mock.notify_user.await_args
+    assert first_call_args is not None
+    assert first_call_args.kwargs["user_id"] == helper_id
+    assert first_call_args.kwargs["send_push"] is True
+
+    # Mark helper online in Redis -> send_push=False
+    notif_mock.notify_user.reset_mock()
+    await redis_client.set(presence_key(helper_id, "conn-1"), "1", ex=60)
+    await redis_client.sadd(presence_set_key(helper_id), "conn-1")
+
+    await service._notify_message_received(
+        booking=booking,
+        sender_id=customer_id,
+        message_id=uuid.uuid4(),
+        preview="See you soon!",
+    )
+    notif_mock.notify_user.assert_awaited_once()
+    call_args = notif_mock.notify_user.await_args
+    assert call_args is not None
+    assert call_args.kwargs["send_push"] is False
+    await redis_client.aclose()
+
+
+@pytest.mark.asyncio
+async def test_notifications_http_endpoints_and_sse_headers() -> None:
+    import fakeredis.aioredis as fakeredis
+    from app.core.exceptions import register_exception_handlers
+    from app.core.security import TokenPayload, get_current_user
+    from app.db.redis import get_redis
+    from app.modules.notifications.router import router as notifications_router
+    from app.modules.notifications.schemas import (
+        MarkAllReadResponse,
+        NotificationItemResponse,
+        NotificationStreamTicketResponse,
+        PaginatedNotificationsResponse,
+        PushTokenResponse,
+        UnregisterPushTokenResponse,
+    )
+    from app.modules.notifications.service import get_notification_service
+    from app.modules.users.router import _get_notification_service as users_get_notif
+    from app.modules.users.router import router as users_router
+    from fastapi import FastAPI
+    from httpx import ASGITransport, AsyncClient
+
+    uid = uuid.uuid4()
+    now = datetime.now(UTC)
+    notif_id = uuid.uuid4()
+    redis_client = fakeredis.FakeRedis(decode_responses=False)
+
+    mock_service = MagicMock()
+    mock_service.register_push_token = AsyncMock(
+        return_value=PushTokenResponse(
+            id=uuid.uuid4(),
+            user_id=uid,
+            platform="web",
+            is_active=True,
+            last_seen_at=now,
+            created_at=now,
+        )
+    )
+    mock_service.unregister_push_token = AsyncMock(
+        return_value=UnregisterPushTokenResponse(removed=True)
+    )
+    mock_service.list_notifications = AsyncMock(
+        return_value=PaginatedNotificationsResponse(
+            items=[],
+            total=0,
+            unread_count=2,
+            page=1,
+            page_size=20,
+        )
+    )
+    mock_service.mark_notification_read = AsyncMock(
+        return_value=NotificationItemResponse(
+            id=notif_id,
+            user_id=uid,
+            event_type="booking.completed",
+            title="Done",
+            body="Rate helper",
+            read_at=now,
+            created_at=now,
+        )
+    )
+    mock_service.mark_all_read = AsyncMock(return_value=MarkAllReadResponse(marked_count=2))
+    mock_service.issue_stream_ticket = AsyncMock(
+        return_value=NotificationStreamTicketResponse(ticket="tok123", expires_in_seconds=30)
+    )
+
+    test_app = FastAPI()
+    register_exception_handlers(test_app)
+    test_app.include_router(notifications_router, prefix="/api/v1/notifications")
+    test_app.include_router(users_router, prefix="/api/v1/users")
+    test_app.dependency_overrides[get_current_user] = lambda: TokenPayload(
+        sub=str(uid),
+        role="customer",
+        type="access",
+        exp=now + timedelta(hours=1),
+        iat=now,
+    )
+    test_app.dependency_overrides[get_notification_service] = lambda: mock_service
+    test_app.dependency_overrides[users_get_notif] = lambda: mock_service
+    test_app.dependency_overrides[get_redis] = lambda: redis_client
+
+    async with AsyncClient(transport=ASGITransport(app=test_app), base_url="http://test") as ac:
+        put_res = await ac.put(
+            "/api/v1/users/me/fcm-token",
+            json={"token": "fcm_pwa_token_12345678", "platform": "web"},
+        )
+        assert put_res.status_code == 200
+        assert put_res.json()["platform"] == "web"
+
+        del_res = await ac.request(
+            "DELETE",
+            "/api/v1/users/me/fcm-token",
+            json={"token": "fcm_pwa_token_12345678"},
+        )
+        assert del_res.status_code == 200
+        assert del_res.json() == {"removed": True}
+
+        list_res = await ac.get("/api/v1/notifications?unread_only=true")
+        assert list_res.status_code == 200
+        assert list_res.json()["unread_count"] == 2
+
+        read_res = await ac.post(f"/api/v1/notifications/{notif_id}/read")
+        assert read_res.status_code == 200
+
+        read_all_res = await ac.post("/api/v1/notifications/read-all")
+        assert read_all_res.status_code == 200
+        assert read_all_res.json() == {"marked_count": 2}
+
+        ticket_res = await ac.post("/api/v1/notifications/stream-ticket")
+        assert ticket_res.status_code == 200
+        assert ticket_res.json()["ticket"] == "tok123"
+
+    await redis_client.aclose()

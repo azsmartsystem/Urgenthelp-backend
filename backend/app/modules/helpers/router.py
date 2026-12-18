@@ -22,9 +22,12 @@ from app.modules.helpers.schemas import (
 )
 from app.modules.helpers.service import HelperService
 from app.modules.notifications.push import get_push_provider
+from app.modules.notifications.service import NotificationService, get_notification_service
 from app.modules.payments.router import _get_service as _get_payment_service
 from app.modules.payments.schemas import HelperBankAccountResponse, SetHelperBankAccountRequest
 from app.modules.payments.service import PaymentService
+from app.modules.reviews.schemas import PaginatedHelperReviewsResponse
+from app.modules.reviews.service import ReviewService
 from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -45,12 +48,24 @@ def _get_booking_service(
     db: Annotated[AsyncSession, Depends(get_db)],
     settings: Annotated[Settings, Depends(get_settings)],
     payment_service: Annotated[PaymentService, Depends(_get_payment_service)],
+    notification_service: Annotated[NotificationService, Depends(get_notification_service)],
 ) -> BookingService:
     return BookingService(
         db=db,
-        push_provider=get_push_provider(),
+        push_provider=get_push_provider(settings),
         conflict_buffer_minutes=settings.BOOKING_CONFLICT_BUFFER_MINUTES,
         payment_service=payment_service,
+        notification_service=notification_service,
+    )
+
+
+def _get_review_service(
+    db: Annotated[AsyncSession, Depends(get_db)],
+    settings: Annotated[Settings, Depends(get_settings)],
+) -> ReviewService:
+    return ReviewService(
+        db=db,
+        review_window_days=settings.REVIEW_WINDOW_DAYS,
     )
 
 
@@ -169,4 +184,19 @@ async def get_helpers_nearby(
         radius_km=radius_km,
         category_id=category_id,
         limit=limit,
+    )
+
+
+@router.get("/{helper_id}/reviews", response_model=PaginatedHelperReviewsResponse, status_code=200)
+async def list_helper_reviews(
+    helper_id: uuid.UUID,
+    service: Annotated[ReviewService, Depends(_get_review_service)],
+    page: Annotated[int, Query(ge=1)] = 1,
+    page_size: Annotated[int, Query(ge=1, le=50)] = 20,
+) -> PaginatedHelperReviewsResponse:
+    """Return paginated public reviews and aggregate rating for a helper."""
+    return await service.list_helper_reviews(
+        helper_id=helper_id,
+        page=page,
+        page_size=page_size,
     )

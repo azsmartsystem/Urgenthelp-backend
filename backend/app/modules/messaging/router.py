@@ -45,6 +45,7 @@ from app.modules.messaging.schemas import (
     WsTypingFrame,
 )
 from app.modules.messaging.service import MessagingService
+from app.modules.notifications.service import NotificationService, get_notification_service
 from fastapi import (
     APIRouter,
     Depends,
@@ -114,13 +115,20 @@ def _build_service(
     settings: Settings,
     storage_backend: StorageBackend,
     manager: ConnectionManager,
+    notification_service: NotificationService | None = None,
 ) -> MessagingService:
+    resolved_notifications = notification_service or get_notification_service(
+        db=db,
+        settings=settings,
+        redis_client=redis_client,
+    )
     return MessagingService(
         db=db,
         redis_client=redis_client,
         storage_backend=storage_backend,
         event_publisher=manager,
         presigned_url_expire_seconds=settings.S3_PRESIGNED_URL_EXPIRE_SECONDS,
+        notification_service=resolved_notifications,
     )
 
 
@@ -130,6 +138,7 @@ def _get_service(
     settings: Annotated[Settings, Depends(get_settings)],
     storage_backend: Annotated[StorageBackend, Depends(_get_storage_backend)],
     manager: Annotated[ConnectionManager, Depends(get_connection_manager)],
+    notification_service: Annotated[NotificationService, Depends(get_notification_service)],
 ) -> MessagingService:
     return _build_service(
         db=db,
@@ -137,6 +146,7 @@ def _get_service(
         settings=settings,
         storage_backend=storage_backend,
         manager=manager,
+        notification_service=notification_service,
     )
 
 

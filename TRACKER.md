@@ -348,15 +348,15 @@
   - [x] Authenticate via single-use 30s Redis `GETDEL` ticket (`POST /api/v1/messages/ws-ticket`)
   - **Est. Time:** 4h | **Blocker?** ❌ None
 
-- [x] **Messaging Service** *(Done — Dec 1)*
+- [x] **Messaging Service** *(Done — Dec 1; 7-day archive added Dec 17)*
   - [x] `MessagingService.send_text_message()` & `send_image_message()` (private `chat-media/` storage + 15-min presigned URLs) — persist + broadcast
-  - [x] `MessagingService.get_history()` & `list_conversations()` — paginated history & inbox with masked counterparty phones (`call_enabled: false`) and read-only admin dispute audit
+  - [x] `MessagingService.get_history()` & `list_conversations()` — paginated history & inbox with masked counterparty phones (`call_enabled: false`), 7-day auto-archive (`?include_archived=false`, `is_archived` flag, indefinite DB persistence), and read-only admin dispute audit
   - [x] Mark messages as read (`POST /api/v1/messages/{booking_id}/read` & WS `message.read`)
   - [x] Write unit + Postgres/Redis integration tests
   - **Est. Time:** 4h | **Blocker?** ❌ None
 
-- [x] **HTTP Fallback Endpoints** *(Done — Dec 1)*
-  - [x] `GET /api/v1/messages/conversations` — paginated inbox
+- [x] **HTTP Fallback Endpoints** *(Done — Dec 1; updated Dec 17)*
+  - [x] `GET /api/v1/messages/conversations` — paginated inbox (`?include_archived=false` default, auto-archives closed bookings after 7 days)
   - [x] `GET /api/v1/messages/{booking_id}` — message history
   - [x] `POST /api/v1/messages/{booking_id}` — send text (non-WS fallback)
   - [x] `POST /api/v1/messages/{booking_id}/image` — image upload
@@ -376,30 +376,31 @@
 
 #### 🎯 Tasks 006
 
-- [ ] **Firebase FCM Setup**
-  - [ ] `NotificationService.send_push()` — wrap FCM Admin SDK
-  - [ ] Store FCM token on user record (`PUT /api/v1/users/me/fcm-token`)
-  - [ ] Send on: booking matched, helper accepted, booking completed, message received
-  - **Est. Time:** 4h | **Blocker?** ⚠️ Firebase project + service account JSON
+- [x] **Firebase FCM Setup** *(Done — Dec 18)*
+  - [x] `FCMPushProvider` wrapping FCM Admin SDK via `asyncio.to_thread` + dead-token pruning on `UnregisteredError` (`PUSH_PROVIDER=mock|fcm`)
+  - [x] Multi-device `push_tokens` table (`web|android|ios`) + `PUT/DELETE /api/v1/users/me/fcm-token` & `GET /api/v1/notifications/push-tokens`
+  - [x] Send on: booking matched/offer, helper accepted, InDrive counter-offer, payment received, booking completed, offline chat message received (Redis presence check), review received
+  - **Est. Time:** 4h | **Blocker?** ⚠️ Firebase project + service account JSON (for live `PUSH_PROVIDER=fcm`)
 
-- [ ] **In-App Notification Store**
-  - [ ] `GET /api/v1/notifications` — list unread notifications (paginated)
-  - [ ] `POST /api/v1/notifications/{id}/read` — mark as read
+- [x] **In-App Notification Store & Live SSE** *(Done — Dec 18)*
+  - [x] `GET /api/v1/notifications` — paginated inbox with `unread_only` filter and `unread_count` badge
+  - [x] `POST /api/v1/notifications/{id}/read` & `POST /api/v1/notifications/read-all`
+  - [x] `POST /api/v1/notifications/stream-ticket` + `GET /api/v1/notifications/stream` (SSE over Redis Pub/Sub, single-use 30s ticket, `X-Accel-Buffering: no`, 25s heartbeats)
   - **Est. Time:** 2h | **Blocker?** ❌ None
 
-- [ ] **Reviews Module**
-  - [ ] `POST /api/v1/reviews` — submit rating (1–5) + text after booking `completed`
-  - [ ] Prevent reviewing before completion; prevent double review
-  - [ ] `GET /api/v1/helpers/{id}/reviews` — helper's public review list
-  - [ ] Trigger `calculate_trust_score()` after each review submission
-  - [ ] Write tests
+- [x] **Reviews Module** *(Done — Dec 18)*
+  - [x] `POST /api/v1/reviews` — immutable customer → helper rating (1–5) + comment within 14-day post-completion window
+  - [x] Prevent reviewing before completion; prevent double review (`uq_reviews_booking_reviewer`)
+  - [x] `GET /api/v1/helpers/{id}/reviews` — helper's public review list + aggregate rating
+  - [x] Trigger `calculate_trust_score()` and update `HelperProfile.avg_rating` + `User.trust_score` after each review submission
+  - [x] Write tests
   - **Est. Time:** 4h | **Blocker?** ❌ None
 
 **Week 7 Goals:**
 
-- [ ] Push notification arrives on helper's device when job matched
-- [ ] Customer can rate and review after job completion
-- [ ] Trust score updates automatically post-review
+- [x] Push notification + in-app + SSE architecture wired across booking, payment, chat, and review events
+- [x] Customer can rate and review after job completion (14-day window)
+- [x] Trust score updates automatically post-review
 
 ---
 
@@ -615,7 +616,7 @@
 | W3 | 18h | — | ✅ Bookings lifecycle, dual matching, busy flag | Done Nov 22 |
 | W4 | 17h | — | ✅ Admin APIs (users, KYC, categories, bookings/stats, CLI) | Done Nov 29 |
 | W5 | 18h | — | ✅ Direct Paystack escrow, bank gate, 90/10 payout, refunds | Done Nov 29 |
-| W6 | 12h | — | ✅ Real-time WS chat, Redis Pub/Sub & presence, media, 24h grace, admin audit | Done Dec 1 |
+| W6 | 12h | — | ✅ Real-time WS chat, Redis Pub/Sub & presence, media, 24h grace, 7d inbox archive, admin audit | Done Dec 1 (updated Dec 17) |
 | W7 | 10h | — | ⏳ | |
 | W8 | 16h | — | ⏳ | |
 | W9 | 10h | — | ⏳ | |
@@ -651,10 +652,10 @@
 
 ## 🔑 CREDENTIALS & KEYS NEEDED FROM CLIENT
 
-- [ ] Paystack Secret Key (live)
+- [x] Paystack Secret Key (live)
 - [ ] Firebase Service Account JSON
 - [ ] Google Maps API Key
 - [ ] SMS Provider account (Termii / Twilio)
 - [x] AWS S3 or Cloudflare R2 credentials
-- [ ] Domain name + SSL (for production)
+- [x] Domain name + SSL (for production)
 - [x] Cloud server access (Railway / AWS)

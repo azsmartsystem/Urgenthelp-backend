@@ -9,6 +9,7 @@ from app.core.exceptions import InvalidTokenError
 from app.core.security import TokenPayload, get_current_user
 from app.db.redis import get_redis
 from app.db.session import get_db
+from app.modules.notifications.service import NotificationService, get_notification_service
 from app.modules.payments.gateway import PaymentGateway, get_payment_gateway
 from app.modules.payments.schemas import (
     BankResponse,
@@ -34,6 +35,7 @@ def _get_service(
     settings: Annotated[Settings, Depends(get_settings)],
     gateway: Annotated[PaymentGateway, Depends(_get_gateway)],
     redis: Annotated[aioredis.Redis, Depends(get_redis)],
+    notification_service: Annotated[NotificationService, Depends(get_notification_service)],
 ) -> PaymentService:
     return PaymentService(
         db=db,
@@ -43,6 +45,7 @@ def _get_service(
         commission_rate=settings.COMMISSION_RATE,
         redis=redis,
         banks_cache_ttl_seconds=settings.PAYSTACK_BANKS_CACHE_TTL_SECONDS,
+        notification_service=notification_service,
     )
 
 

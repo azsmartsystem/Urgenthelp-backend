@@ -71,6 +71,7 @@ class Settings(BaseSettings):
     S3_PRESIGNED_URL_EXPIRE_SECONDS: int = Field(default=900, ge=60, le=86400)
 
     # ── Firebase (Push Notifications) ─────────────────────────────────────────
+    PUSH_PROVIDER: Literal["mock", "fcm"] = "mock"
     FIREBASE_CREDENTIALS_JSON: str  # path to service account JSON file
 
     # ── Geocoding / Google Maps ──────────────────────────────────────────────
@@ -125,6 +126,7 @@ class Settings(BaseSettings):
     MAX_HELPER_MATCH_RADIUS_KM: float = Field(default=20.0, ge=1.0)
     DEFAULT_MATCH_RADIUS_KM: float = Field(default=5.0, ge=1.0)
     BOOKING_CONFLICT_BUFFER_MINUTES: int = Field(default=30, ge=0)
+    REVIEW_WINDOW_DAYS: int = Field(default=14, ge=1, le=365)
 
     @field_validator("DEV_STATIC_OTP", mode="before")
     @classmethod
@@ -216,6 +218,14 @@ class Settings(BaseSettings):
                     "PAYSTACK_SECRET_KEY must be set to a real key when "
                     "PAYMENT_PROVIDER is 'paystack'."
                 )
+        return self
+
+    @model_validator(mode="after")
+    def validate_push_settings(self) -> Self:
+        if self.PUSH_PROVIDER == "fcm" and not self.FIREBASE_CREDENTIALS_JSON.strip():
+            raise ValueError(
+                "FIREBASE_CREDENTIALS_JSON must be non-empty when PUSH_PROVIDER is 'fcm'."
+            )
         return self
 
     @model_validator(mode="after")

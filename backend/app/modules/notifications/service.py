@@ -1,29 +1,34 @@
-"""Notification service — business logic for preferences and multi-channel dispatch."""
+"""Notification service — preferences, push tokens, in-app store, SSE, and dispatch."""
 
 import uuid
+from datetime import UTC, datetime
 from typing import Annotated, Protocol
 
+import redis.asyncio as aioredis
 import structlog
 from app.core.config import Settings, get_settings
 from app.core.exceptions import (
     EmailDispatchError,
     InactiveUserError,
+    NotificationNotFoundError,
     TransactionalOptOutError,
     UrgentHelpError,
     UserNotFoundError,
 )
 from app.core.validators import CanonicalPhone
+from app.db.redis import get_redis
 from app.db.session import get_db
 from app.modules.notifications.dispatcher import (
     DispatchPayload,
     InlineDispatcher,
     NotificationDispatcher,
+    deactivate_push_token_standalone,
 )
 from app.modules.notifications.dispatcher import (
     mask_email as _mask_email,
 )
 from app.modules.notifications.email import EmailProvider, get_email_provider
-from app.modules.notifications.model import NotificationPreference
+from app.modules.notifications.model import Notification, NotificationPreference, PushToken
 from app.modules.notifications.push import PushProvider, get_push_provider
 from app.modules.notifications.registry import (
     DEFAULT_PREFERENCES,
@@ -35,15 +40,28 @@ from app.modules.notifications.registry import (
 )
 from app.modules.notifications.schemas import (
     DeliveryResult,
+    MarkAllReadResponse,
     NotificationContent,
+    NotificationItemResponse,
+    NotificationStreamTicketResponse,
+    PaginatedNotificationsResponse,
     PreferenceItem,
     PreferencesResponse,
+    PushTokenResponse,
+    RegisterPushTokenRequest,
+    UnregisterPushTokenRequest,
+    UnregisterPushTokenResponse,
     UpdatePreferencesRequest,
 )
 from app.modules.notifications.sms import SMSProvider, get_sms_provider
+from app.modules.notifications.stream import (
+    consume_stream_ticket,
+    issue_stream_ticket,
+    publish_notification_event,
+)
 from app.modules.users.model import User
 from fastapi import BackgroundTasks, Depends
-from sqlalchemy import func, select
+from sqlalchemy import CursorResult, func, select, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -86,7 +104,7 @@ def get_background_tasks(background_tasks: BackgroundTasks) -> BackgroundTasks:
 
 
 class NotificationService:
-    """Encapsulates notification preferences and multi-channel dispatch workflows."""
+    """Encapsulates notification preferences, tokens, in-app store, SSE, and dispatch."""
 
     def __init__(
         self,
@@ -97,12 +115,14 @@ class NotificationService:
         db: AsyncSession | None = None,
         dispatcher: NotificationDispatcher | None = None,
         preference_sink: PreferenceSink | None = None,
+        redis_client: aioredis.Redis | None = None,
     ) -> None:
         self._settings = settings or get_settings()
         self._sms_provider = sms_provider or get_sms_provider(self._settings)
         self._email_provider = email_provider or get_email_provider(self._settings)
         self._push_provider = push_provider or get_push_provider(self._settings)
         self._db = db
+        self._redis = redis_client
         self._dispatcher: NotificationDispatcher = dispatcher or InlineDispatcher(
             sms_provider=self._sms_provider,
             email_provider=self._email_provider,
@@ -114,9 +134,17 @@ class NotificationService:
         if self._db is None:
             raise UrgentHelpError(
                 code="NOTIFICATION_DB_REQUIRED",
-                detail="Database session is required for notification preference operations.",
+                detail="Database session is required for notification operations.",
             )
         return self._db
+
+    def _require_redis(self) -> aioredis.Redis:
+        if self._redis is None:
+            raise UrgentHelpError(
+                code="NOTIFICATION_REDIS_REQUIRED",
+                detail="Redis client is required for notification streaming operations.",
+            )
+        return self._redis
 
     async def _get_active_user(self, db: AsyncSession, user_id: uuid.UUID) -> User:
         user = await db.get(User, user_id)
@@ -125,6 +153,338 @@ class NotificationService:
         if not user.is_active:
             raise InactiveUserError(context={"user_id": str(user_id)})
         return user
+
+    # ─── Push Token Management (Multi-Device) ─────────────────────────────────
+
+    async def register_push_token(
+        self,
+        user_id: uuid.UUID,
+        payload: RegisterPushTokenRequest,
+    ) -> PushTokenResponse:
+        """Upsert an FCM device token for web/android/ios, reassigning ownership if reused."""
+        db = self._require_db()
+        await self._get_active_user(db, user_id)
+
+        now = datetime.now(UTC)
+        insert_stmt = pg_insert(PushToken).values(
+            id=uuid.uuid4(),
+            user_id=user_id,
+            token=payload.token,
+            platform=payload.platform,
+            is_active=True,
+            last_seen_at=now,
+        )
+        upsert_stmt = insert_stmt.on_conflict_do_update(
+            index_elements=["token"],
+            set_={
+                "user_id": user_id,
+                "platform": payload.platform,
+                "is_active": True,
+                "last_seen_at": now,
+                "updated_at": func.now(),
+            },
+        ).returning(PushToken)
+        try:
+            result = await db.execute(upsert_stmt)
+            token_row = result.scalar_one()
+            await db.commit()
+        except Exception:
+            await db.rollback()
+            raise
+
+        logger.info(
+            "push_token_registered",
+            user_id=str(user_id),
+            platform=payload.platform,
+            token_id=str(token_row.id),
+        )
+        return PushTokenResponse.model_validate(token_row)
+
+    async def unregister_push_token(
+        self,
+        user_id: uuid.UUID,
+        payload: UnregisterPushTokenRequest,
+    ) -> UnregisterPushTokenResponse:
+        """Deactivate a push token belonging to the authenticated user (e.g. on logout)."""
+        db = self._require_db()
+        await self._get_active_user(db, user_id)
+
+        stmt = (
+            update(PushToken)
+            .where(
+                PushToken.user_id == user_id,
+                PushToken.token == payload.token,
+                PushToken.is_active.is_(True),
+            )
+            .values(is_active=False, updated_at=func.now())
+        )
+        try:
+            result = await db.execute(stmt)
+            await db.commit()
+        except Exception:
+            await db.rollback()
+            raise
+
+        rowcount = result.rowcount if isinstance(result, CursorResult) else 0
+        removed = bool(rowcount and rowcount > 0)
+        logger.info("push_token_unregistered", user_id=str(user_id), removed=removed)
+        return UnregisterPushTokenResponse(removed=removed)
+
+    async def list_push_tokens(self, user_id: uuid.UUID) -> list[PushTokenResponse]:
+        """List active push tokens registered for the authenticated user."""
+        db = self._require_db()
+        await self._get_active_user(db, user_id)
+
+        stmt = (
+            select(PushToken)
+            .where(PushToken.user_id == user_id, PushToken.is_active.is_(True))
+            .order_by(PushToken.last_seen_at.desc())
+        )
+        result = await db.execute(stmt)
+        rows = result.scalars().all()
+        return [PushTokenResponse.model_validate(row) for row in rows]
+
+    # ─── In-App Notification Store ────────────────────────────────────────────
+
+    async def list_notifications(
+        self,
+        user_id: uuid.UUID,
+        *,
+        unread_only: bool = False,
+        page: int = 1,
+        page_size: int = 20,
+    ) -> PaginatedNotificationsResponse:
+        """Return paginated in-app notifications plus total unread badge count."""
+        db = self._require_db()
+        await self._get_active_user(db, user_id)
+
+        unread_stmt = select(func.count(Notification.id)).where(
+            Notification.user_id == user_id,
+            Notification.read_at.is_(None),
+        )
+        unread_count = int((await db.execute(unread_stmt)).scalar_one() or 0)
+
+        base_filter = [Notification.user_id == user_id]
+        if unread_only:
+            base_filter.append(Notification.read_at.is_(None))
+
+        total_stmt = select(func.count(Notification.id)).where(*base_filter)
+        total = int((await db.execute(total_stmt)).scalar_one() or 0)
+
+        items_stmt = (
+            select(Notification)
+            .where(*base_filter)
+            .order_by(Notification.created_at.desc())
+            .offset((page - 1) * page_size)
+            .limit(page_size)
+        )
+        rows = (await db.execute(items_stmt)).scalars().all()
+
+        return PaginatedNotificationsResponse(
+            items=[NotificationItemResponse.model_validate(row) for row in rows],
+            total=total,
+            unread_count=unread_count,
+            page=page,
+            page_size=page_size,
+        )
+
+    async def mark_notification_read(
+        self,
+        user_id: uuid.UUID,
+        notification_id: uuid.UUID,
+    ) -> NotificationItemResponse:
+        """Mark a single notification as read (idempotent)."""
+        db = self._require_db()
+        await self._get_active_user(db, user_id)
+
+        stmt = select(Notification).where(
+            Notification.id == notification_id,
+            Notification.user_id == user_id,
+        )
+        row = (await db.execute(stmt)).scalar_one_or_none()
+        if row is None:
+            raise NotificationNotFoundError(context={"notification_id": str(notification_id)})
+
+        if row.read_at is None:
+            row.read_at = datetime.now(UTC)
+            try:
+                await db.commit()
+                await db.refresh(row)
+            except Exception:
+                await db.rollback()
+                raise
+
+        return NotificationItemResponse.model_validate(row)
+
+    async def mark_all_read(self, user_id: uuid.UUID) -> MarkAllReadResponse:
+        """Mark every unread notification for the authenticated user as read."""
+        db = self._require_db()
+        await self._get_active_user(db, user_id)
+
+        now = datetime.now(UTC)
+        stmt = (
+            update(Notification)
+            .where(Notification.user_id == user_id, Notification.read_at.is_(None))
+            .values(read_at=now, updated_at=func.now())
+        )
+        try:
+            result = await db.execute(stmt)
+            await db.commit()
+        except Exception:
+            await db.rollback()
+            raise
+
+        rowcount = result.rowcount if isinstance(result, CursorResult) else 0
+        marked_count = int(rowcount) if rowcount and rowcount > 0 else 0
+        logger.info("notifications_marked_all_read", user_id=str(user_id), count=marked_count)
+        return MarkAllReadResponse(marked_count=marked_count)
+
+    # ─── SSE Stream Authentication ────────────────────────────────────────────
+
+    async def issue_stream_ticket(self, user_id: uuid.UUID) -> NotificationStreamTicketResponse:
+        """Issue a single-use 30s Redis ticket for EventSource SSE authentication."""
+        db = self._require_db()
+        redis_client = self._require_redis()
+        await self._get_active_user(db, user_id)
+        ticket, ttl = await issue_stream_ticket(redis_client, user_id)
+        return NotificationStreamTicketResponse(ticket=ticket, expires_in_seconds=ttl)
+
+    async def consume_stream_ticket(self, ticket: str) -> uuid.UUID:
+        """Consume a single-use SSE stream ticket and return the authenticated user UUID."""
+        redis_client = self._require_redis()
+        return await consume_stream_ticket(redis_client, ticket)
+
+    # ─── Unified In-App + SSE + Multi-Device Push Delivery ───────────────────
+
+    async def _list_active_push_tokens(self, user_id: uuid.UUID) -> list[str]:
+        """Return active FCM tokens for ``user_id`` inside a DB savepoint."""
+        if self._db is None:
+            return []
+        try:
+            async with self._db.begin_nested():
+                stmt = (
+                    select(PushToken.token)
+                    .where(PushToken.user_id == user_id, PushToken.is_active.is_(True))
+                    .order_by(PushToken.last_seen_at.desc())
+                )
+                result = await self._db.execute(stmt)
+                raw_tokens = result.scalars().all()
+                tokens = [t for t in raw_tokens if isinstance(t, str) and bool(t)]
+                if tokens:
+                    return tokens
+                user = await self._db.get(User, user_id)
+        except Exception as exc:
+            logger.warning(
+                "push_tokens_lookup_failed",
+                user_id=str(user_id),
+                error=str(exc),
+            )
+            return []
+
+        if user is None:
+            return []
+        legacy_token: object = getattr(user, "fcm_token", None)
+        if isinstance(legacy_token, str) and legacy_token:
+            return [legacy_token]
+        return []
+
+    async def notify_user(
+        self,
+        *,
+        user_id: uuid.UUID,
+        event_type: str,
+        title: str,
+        body: str,
+        data: dict[str, str] | None = None,
+        send_push: bool = True,
+        commit: bool = False,
+    ) -> NotificationItemResponse | None:
+        """Persist an in-app notification, publish to SSE, and fan out push to all active devices.
+
+        Never raises provider or Redis errors so domain transactions (bookings, payments,
+        messaging, reviews) remain resilient.
+        """
+        event_class = get_event_class(event_type)
+        persisted_item: NotificationItemResponse | None = None
+
+        if self._db is not None:
+            try:
+                now = datetime.now(UTC)
+                async with self._db.begin_nested():
+                    row = Notification(
+                        id=uuid.uuid4(),
+                        user_id=user_id,
+                        event_type=event_type,
+                        title=title[:200],
+                        body=body,
+                        data=data,
+                        created_at=now,
+                        updated_at=now,
+                    )
+                    self._db.add(row)
+                    await self._db.flush()
+                    persisted_item = NotificationItemResponse.model_validate(row)
+                if commit:
+                    await self._db.commit()
+            except Exception as exc:
+                logger.warning(
+                    "notification_persist_failed",
+                    user_id=str(user_id),
+                    event_type=event_type,
+                    error=str(exc),
+                )
+
+        if persisted_item is not None:
+            await publish_notification_event(self._redis, persisted_item)
+
+        if not send_push:
+            return persisted_item
+
+        allowed, pref_reason = await self._check_preference_with_reason(
+            user_id=user_id,
+            channel="push",
+            event_type=event_type,
+        )
+        if not allowed:
+            logger.info(
+                "notification_push_suppressed",
+                user_id=str(user_id),
+                event_type=event_type,
+                reason=pref_reason,
+            )
+            return persisted_item
+
+        tokens = await self._list_active_push_tokens(user_id)
+        if not tokens:
+            logger.info(
+                "notification_push_suppressed",
+                user_id=str(user_id),
+                event_type=event_type,
+                reason="no_device_token",
+            )
+            return persisted_item
+
+        content = NotificationContent(title=title, body=body, data=data)
+        for token in tokens:
+            payload = DispatchPayload(
+                user_id=user_id,
+                channel="push",
+                event_type=event_type,
+                event_class=event_class,
+                recipient=token,
+                content=content,
+            )
+            try:
+                await self._dispatcher.dispatch(payload)
+            except Exception as exc:
+                logger.warning(
+                    "notification_push_fanout_failed",
+                    user_id=str(user_id),
+                    event_type=event_type,
+                    error=str(exc),
+                )
+
+        return persisted_item
 
     # ─── Preference Management ────────────────────────────────────────────────
 
@@ -316,6 +676,24 @@ class NotificationService:
                 return None, "phone_unverified"
             return user.phone, None
 
+        try:
+            async with self._db.begin_nested():
+                token_stmt = (
+                    select(PushToken.token)
+                    .where(PushToken.user_id == user_id, PushToken.is_active.is_(True))
+                    .order_by(PushToken.last_seen_at.desc())
+                    .limit(1)
+                )
+                stored_token: object = (await self._db.execute(token_stmt)).scalar_one_or_none()
+                if isinstance(stored_token, str) and stored_token:
+                    return stored_token, None
+        except Exception as exc:
+            logger.warning(
+                "push_token_lookup_failed",
+                user_id=str(user_id),
+                error=str(exc),
+            )
+
         raw_token: object = getattr(user, "fcm_token", None)
         if not isinstance(raw_token, str) or not raw_token:
             return None, "no_device_token"
@@ -476,8 +854,9 @@ def get_notification_service(
     db: Annotated[AsyncSession | None, Depends(get_db)] = None,
     settings: Annotated[Settings | None, Depends(get_settings)] = None,
     background_tasks: Annotated[BackgroundTasks | None, Depends(get_background_tasks)] = None,
+    redis_client: Annotated[aioredis.Redis | None, Depends(get_redis)] = None,
 ) -> NotificationService:
-    """FastAPI dependency factory wiring NotificationService with DB and InlineDispatcher."""
+    """FastAPI dependency factory wiring NotificationService with DB, Redis, and dispatcher."""
     resolved_settings = settings or get_settings()
     sms_provider = get_sms_provider(resolved_settings)
     email_provider = get_email_provider(resolved_settings)
@@ -487,6 +866,7 @@ def get_notification_service(
         email_provider=email_provider,
         push_provider=push_provider,
         background_tasks=background_tasks,
+        on_unregistered_token=deactivate_push_token_standalone,
     )
     return NotificationService(
         sms_provider=sms_provider,
@@ -495,4 +875,5 @@ def get_notification_service(
         push_provider=push_provider,
         db=db,
         dispatcher=dispatcher,
+        redis_client=redis_client,
     )

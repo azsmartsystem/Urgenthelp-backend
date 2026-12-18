@@ -12,6 +12,12 @@ from app.core.security import TokenPayload, get_current_user
 from app.core.storage import StorageBackend, get_storage_backend
 from app.db.redis import get_redis
 from app.db.session import get_db
+from app.modules.notifications.schemas import (
+    PushTokenResponse,
+    RegisterPushTokenRequest,
+    UnregisterPushTokenRequest,
+    UnregisterPushTokenResponse,
+)
 from app.modules.notifications.service import (
     NotificationService,
     get_background_tasks,
@@ -39,11 +45,13 @@ def _get_notification_service(
     settings: Annotated[Settings, Depends(get_settings)],
     db: Annotated[AsyncSession | None, Depends(get_db)] = None,
     background_tasks: Annotated[BackgroundTasks | None, Depends(get_background_tasks)] = None,
+    redis_client: Annotated[aioredis.Redis | None, Depends(get_redis)] = None,
 ) -> NotificationService:
     return get_notification_service(
         db=db,
         settings=settings,
         background_tasks=background_tasks,
+        redis_client=redis_client,
     )
 
 
@@ -183,6 +191,32 @@ async def verify_email(
 ) -> VerifyEmailResponse:
     """Verify an email OTP and activate the email address for the authenticated user."""
     return await service.verify_email(
+        user_id=_parse_user_id(current_user),
+        payload=payload,
+    )
+
+
+@router.put("/me/fcm-token", response_model=PushTokenResponse, status_code=200)
+async def register_fcm_token(
+    payload: RegisterPushTokenRequest,
+    current_user: Annotated[TokenPayload, Depends(get_current_user)],
+    notification_service: Annotated[NotificationService, Depends(_get_notification_service)],
+) -> PushTokenResponse:
+    """Register or refresh an FCM push token for the authenticated user's device."""
+    return await notification_service.register_push_token(
+        user_id=_parse_user_id(current_user),
+        payload=payload,
+    )
+
+
+@router.delete("/me/fcm-token", response_model=UnregisterPushTokenResponse, status_code=200)
+async def unregister_fcm_token(
+    payload: UnregisterPushTokenRequest,
+    current_user: Annotated[TokenPayload, Depends(get_current_user)],
+    notification_service: Annotated[NotificationService, Depends(_get_notification_service)],
+) -> UnregisterPushTokenResponse:
+    """Deactivate a registered FCM push token for the authenticated user (e.g. on logout)."""
+    return await notification_service.unregister_push_token(
         user_id=_parse_user_id(current_user),
         payload=payload,
     )

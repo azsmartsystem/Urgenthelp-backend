@@ -25,6 +25,7 @@ from app.core.exceptions import (
 )
 from app.modules.bookings.model import Booking
 from app.modules.helpers.model import HelperProfile
+from app.modules.notifications.service import NotificationService
 from app.modules.payments.gateway import (
     PaymentGateway,
     calculate_customer_checkout_amounts,
@@ -71,6 +72,7 @@ class PaymentService:
         commission_rate: float = 0.10,
         redis: aioredis.Redis | None = None,
         banks_cache_ttl_seconds: int = 86_400,
+        notification_service: NotificationService | None = None,
     ) -> None:
         self._db = db
         self._gateway = gateway
@@ -79,6 +81,50 @@ class PaymentService:
         self._commission_rate = commission_rate
         self._redis = redis
         self._banks_cache_ttl_seconds = banks_cache_ttl_seconds
+        self._notification_service = notification_service
+
+    async def _notify_payment_received(self, payment: Payment) -> None:
+        if self._notification_service is None:
+            return
+        amount_ngn = round(payment.amount_kobo / 100.0, 2)
+        payload_data = {
+            "event": "payment.received",
+            "booking_id": str(payment.booking_id),
+            "payment_id": str(payment.id),
+        }
+        try:
+            await self._notification_service.notify_user(
+                user_id=payment.customer_id,
+                event_type="payment.received",
+                title="Payment Received",
+                body=f"Your payment of NGN {amount_ngn:,.2f} has been confirmed.",
+                data=payload_data,
+                commit=True,
+            )
+        except Exception as exc:
+            logger.warning(
+                "payment_received_customer_notification_failed",
+                payment_id=str(payment.id),
+                error=str(exc),
+            )
+
+        try:
+            booking = await self._db.get(Booking, payment.booking_id)
+            if booking is not None and booking.helper_id is not None:
+                await self._notification_service.notify_user(
+                    user_id=booking.helper_id,
+                    event_type="payment.received",
+                    title="Booking Paid",
+                    body=f"Customer payment of NGN {amount_ngn:,.2f} is confirmed in escrow.",
+                    data=payload_data,
+                    commit=True,
+                )
+        except Exception as exc:
+            logger.warning(
+                "payment_received_helper_notification_failed",
+                payment_id=str(payment.id),
+                error=str(exc),
+            )
 
     # ─── Helpers ──────────────────────────────────────────────────────────────
 
@@ -460,6 +506,7 @@ class PaymentService:
         payment.paid_at = datetime.now(UTC)
         payment.gateway_reference = str(gateway_id) if gateway_id is not None else ref
         await self._db.commit()
+        await self._notify_payment_received(payment)
 
         logger.info(
             "paystack_charge_confirmed",
@@ -666,6 +713,7 @@ class PaymentService:
             payment.gateway_reference = verified.gateway_reference or payment.reference
             await self._db.commit()
             await self._db.refresh(payment)
+            await self._notify_payment_received(payment)
             logger.info(
                 "paystack_charge_confirmed_via_verify",
                 payment_id=str(payment.id),

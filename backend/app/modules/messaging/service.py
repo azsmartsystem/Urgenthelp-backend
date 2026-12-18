@@ -45,6 +45,7 @@ from app.modules.messaging.schemas import (
     WsOutboundFrame,
     WsTicketResponse,
 )
+from app.modules.notifications.service import NotificationService
 from app.modules.users.model import User
 from sqlalchemy import ColumnElement, and_, func, or_, select, update
 from sqlalchemy.exc import IntegrityError
@@ -101,12 +102,64 @@ class MessagingService:
         storage_backend: StorageBackend | None = None,
         event_publisher: MessagingEventPublisher | None = None,
         presigned_url_expire_seconds: int = DEFAULT_PRESIGNED_URL_TTL_SECONDS,
+        notification_service: NotificationService | None = None,
     ) -> None:
         self._db = db
         self._redis = redis_client
         self._storage = storage_backend
         self._publisher = event_publisher
         self._presigned_url_expire_seconds = presigned_url_expire_seconds
+        self._notification_service = notification_service
+
+    async def _notify_message_received(
+        self,
+        *,
+        booking: Booking,
+        sender_id: uuid.UUID,
+        message_id: uuid.UUID,
+        preview: str,
+    ) -> None:
+        """Persist in-app notification + SSE, firing FCM push ONLY when recipient is offline."""
+        if self._notification_service is None:
+            return
+        recipient_id = (
+            booking.helper_id if sender_id == booking.customer_id else booking.customer_id
+        )
+        if recipient_id is None:
+            return
+
+        try:
+            recipient_online = await self.is_user_online(recipient_id)
+        except Exception as exc:
+            logger.warning(
+                "message_presence_check_failed",
+                recipient_id=str(recipient_id),
+                error=str(exc),
+            )
+            recipient_online = False
+
+        truncated = preview if len(preview) <= 140 else f"{preview[:137]}..."
+        try:
+            await self._notification_service.notify_user(
+                user_id=recipient_id,
+                event_type="message.received",
+                title="New Message",
+                body=truncated,
+                data={
+                    "event": "message.received",
+                    "booking_id": str(booking.id),
+                    "message_id": str(message_id),
+                },
+                send_push=not recipient_online,
+                commit=True,
+            )
+        except Exception as exc:
+            logger.warning(
+                "message_received_notification_failed",
+                booking_id=str(booking.id),
+                recipient_id=str(recipient_id),
+                error=str(exc),
+            )
 
     # ─── Internal Helpers ─────────────────────────────────────────────────────
 
@@ -734,6 +787,12 @@ class MessagingService:
             booking.id,
             WsMessageNewEvent(booking_id=booking.id, message=dto),
         )
+        await self._notify_message_received(
+            booking=booking,
+            sender_id=sender_id,
+            message_id=message.id,
+            preview=stripped,
+        )
         logger.info(
             "message_sent",
             booking_id=str(booking.id),
@@ -810,6 +869,12 @@ class MessagingService:
         await self._publish_event(
             booking.id,
             WsMessageNewEvent(booking_id=booking.id, message=dto),
+        )
+        await self._notify_message_received(
+            booking=booking,
+            sender_id=sender_id,
+            message_id=message.id,
+            preview=normalized_caption or "Sent an image",
         )
         logger.info(
             "image_message_sent",
