@@ -1,7 +1,7 @@
 {
   "info": {
     "name": "UrgentHelp",
-    "description": "Marketplace backend for UrgentHelp service platform",
+    "description": "Backend REST, WebSocket, and Server-Sent Events (SSE) API for the **UrgentHelp** local-services marketplace.\n\n### Conventions\n- **Authentication:** Pass `Authorization: Bearer <access_token>` on protected routes. WebSockets (`/messages/ws/{booking_id}`, `/ws/tracking/{booking_id}`) and SSE (`/notifications/stream`) use single-use 30-second Redis tickets minted via their respective `POST .../ticket` endpoints.\n- **Phone Numbers:** Nigerian phone numbers (`080...`, `+234...`, `234...`) are normalized automatically to canonical `234XXXXXXXXXX`.\n- **Payments & Escrow:** Direct per-booking Paystack checkout with integer kobo precision (`amount_kobo`, `customer_fee_kobo`, `total_charged_kobo`). Booking completion is gated on `paid` status (`402 PAYMENT_REQUIRED`) and triggers 90/10 payout settlement.\n- **Errors:** All domain errors return a uniform JSON envelope: `{\"code\": \"...\", \"detail\": \"...\", \"path\": \"...\"}`.",
     "schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json"
   },
   "auth": {
@@ -36,7 +36,7 @@
       "name": "Auth",
       "item": [
         {
-          "name": "Check Phone",
+          "name": "Check phone number availability",
           "request": {
             "method": "POST",
             "header": [
@@ -75,7 +75,7 @@
           "response": []
         },
         {
-          "name": "Register",
+          "name": "Register a new customer or helper account",
           "request": {
             "method": "POST",
             "header": [
@@ -113,7 +113,7 @@
           "response": []
         },
         {
-          "name": "Login",
+          "name": "Log in with phone and password",
           "request": {
             "method": "POST",
             "header": [
@@ -170,7 +170,7 @@
           ]
         },
         {
-          "name": "Send Otp",
+          "name": "Send SMS or WhatsApp OTP",
           "request": {
             "method": "POST",
             "header": [
@@ -209,7 +209,7 @@
           "response": []
         },
         {
-          "name": "Verify Otp",
+          "name": "Verify phone OTP and issue JWT pair",
           "request": {
             "method": "POST",
             "header": [
@@ -267,7 +267,7 @@
           ]
         },
         {
-          "name": "Send Email Otp",
+          "name": "Send email verification OTP",
           "request": {
             "method": "POST",
             "header": [
@@ -306,7 +306,7 @@
           "response": []
         },
         {
-          "name": "Verify Email Otp",
+          "name": "Verify email OTP and issue JWT pair",
           "request": {
             "method": "POST",
             "header": [
@@ -364,7 +364,7 @@
           ]
         },
         {
-          "name": "Refresh Tokens",
+          "name": "Rotate refresh token for a new JWT pair",
           "request": {
             "method": "POST",
             "header": [
@@ -421,7 +421,7 @@
           ]
         },
         {
-          "name": "Logout",
+          "name": "Revoke refresh token and log out",
           "request": {
             "method": "POST",
             "header": [
@@ -459,7 +459,7 @@
           "response": []
         },
         {
-          "name": "Forgot Password",
+          "name": "Request password recovery via verified email",
           "request": {
             "method": "POST",
             "header": [
@@ -498,7 +498,7 @@
           "response": []
         },
         {
-          "name": "Reset Password",
+          "name": "Complete password reset with one-time token",
           "request": {
             "method": "POST",
             "header": [
@@ -542,7 +542,7 @@
       "name": "Users",
       "item": [
         {
-          "name": "Get Me",
+          "name": "Get authenticated user profile",
           "request": {
             "method": "GET",
             "header": [],
@@ -563,7 +563,7 @@
           "response": []
         },
         {
-          "name": "Update Profile",
+          "name": "Update authenticated user profile",
           "request": {
             "method": "PUT",
             "header": [
@@ -598,7 +598,7 @@
           "response": []
         },
         {
-          "name": "Upload Profile Photo",
+          "name": "Upload profile photo",
           "request": {
             "method": "POST",
             "header": [],
@@ -630,7 +630,7 @@
           "response": []
         },
         {
-          "name": "Request Email Verification",
+          "name": "Add or change email and send verification OTP",
           "request": {
             "method": "POST",
             "header": [
@@ -666,7 +666,7 @@
           "response": []
         },
         {
-          "name": "Verify Email",
+          "name": "Verify pending email address with OTP",
           "request": {
             "method": "POST",
             "header": [
@@ -703,7 +703,79 @@
           "response": []
         },
         {
-          "name": "Submit Identity Verification",
+          "name": "Register or refresh FCM device push token",
+          "request": {
+            "method": "PUT",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/api/v1/users/me/fcm-token",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "users",
+                "me",
+                "fcm-token"
+              ]
+            },
+            "description": "Register or refresh an FCM push token for the authenticated user's device.",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"token\": \"fcm_web_token_example_9f8e7d6c5b4a3210\",\n  \"platform\": \"web\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "Unregister FCM device push token",
+          "request": {
+            "method": "DELETE",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/api/v1/users/me/fcm-token",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "users",
+                "me",
+                "fcm-token"
+              ]
+            },
+            "description": "Deactivate a registered FCM push token for the authenticated user (e.g. on logout).",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"token\": \"string\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "Upload government ID for KYC verification",
           "request": {
             "method": "POST",
             "header": [],
@@ -831,7 +903,7 @@
       "name": "Helpers",
       "item": [
         {
-          "name": "Become Helper",
+          "name": "Activate helper capability on current account",
           "request": {
             "method": "POST",
             "header": [],
@@ -852,7 +924,7 @@
           "response": []
         },
         {
-          "name": "Get My Helper Profile",
+          "name": "Get authenticated helper profile",
           "request": {
             "method": "GET",
             "header": [],
@@ -873,7 +945,7 @@
           "response": []
         },
         {
-          "name": "Update My Helper Profile",
+          "name": "Update helper skills, radius, availability, and bio",
           "request": {
             "method": "PUT",
             "header": [
@@ -908,7 +980,7 @@
           "response": []
         },
         {
-          "name": "Get My Bank Account",
+          "name": "Get helper payout bank account summary",
           "request": {
             "method": "GET",
             "header": [],
@@ -930,7 +1002,7 @@
           "response": []
         },
         {
-          "name": "Set My Bank Account",
+          "name": "Verify Nigerian NUBAN bank account for payouts",
           "request": {
             "method": "PUT",
             "header": [
@@ -955,7 +1027,7 @@
             "description": "Verify and link a helper's Nigerian NUBAN bank account for automatic payouts.",
             "body": {
               "mode": "raw",
-              "raw": "{\n  \"bank_code\": \"string\",\n  \"bank_name\": \"string\",\n  \"account_number\": \"string\"\n}",
+              "raw": "{\n  \"bank_code\": \"058\",\n  \"bank_name\": \"Guaranty Trust Bank\",\n  \"account_number\": \"0123456789\"\n}",
               "options": {
                 "raw": {
                   "language": "json"
@@ -966,7 +1038,7 @@
           "response": []
         },
         {
-          "name": "List My Helper Bookings",
+          "name": "List helper job queue and pending offers",
           "request": {
             "method": "GET",
             "header": [],
@@ -1032,7 +1104,7 @@
           "response": []
         },
         {
-          "name": "Get Helpers Nearby",
+          "name": "Find nearby helpers sorted by availability and distance",
           "request": {
             "method": "GET",
             "header": [],
@@ -1086,6 +1158,52 @@
             }
           },
           "response": []
+        },
+        {
+          "name": "List public reviews and aggregate rating for a helper",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{base_url}}/api/v1/helpers/:helper_id/reviews",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "helpers",
+                ":helper_id",
+                "reviews"
+              ],
+              "variable": [
+                {
+                  "key": "helper_id",
+                  "value": "00000000-0000-0000-0000-000000000000",
+                  "description": ""
+                }
+              ],
+              "query": [
+                {
+                  "key": "page",
+                  "value": "1",
+                  "disabled": true,
+                  "description": ""
+                },
+                {
+                  "key": "page_size",
+                  "value": "20",
+                  "disabled": true,
+                  "description": ""
+                }
+              ]
+            },
+            "description": "Return paginated public reviews and aggregate rating for a helper.",
+            "auth": {
+              "type": "noauth"
+            }
+          },
+          "response": []
         }
       ]
     },
@@ -1093,7 +1211,7 @@
       "name": "Bookings",
       "item": [
         {
-          "name": "List Customer Bookings",
+          "name": "List authenticated customer bookings",
           "request": {
             "method": "GET",
             "header": [],
@@ -1157,7 +1275,7 @@
           "response": []
         },
         {
-          "name": "Create Booking",
+          "name": "Create a new booking with AI price recommendation",
           "request": {
             "method": "POST",
             "header": [
@@ -1180,7 +1298,7 @@
             "description": "Create a new booking and return its recommended price range.",
             "body": {
               "mode": "raw",
-              "raw": "{\n  \"category_id\": \"00000000-0000-0000-0000-000000000000\",\n  \"address\": \"string\",\n  \"latitude\": 1.0,\n  \"longitude\": 1.0,\n  \"urgency\": \"standard\",\n  \"duration_hours\": 1.0,\n  \"scheduled_at\": \"2026-12-01T10:00:00Z\",\n  \"matching_mode\": \"auto\",\n  \"notes\": \"string\",\n  \"customer_offer_price\": 1.0\n}",
+              "raw": "{\n  \"address\": \"14 Admiralty Way, Lekki Phase 1, Lagos\",\n  \"category_id\": \"00000000-0000-0000-0000-000000000000\",\n  \"duration_hours\": 2.0,\n  \"latitude\": 6.4474,\n  \"longitude\": 3.4723,\n  \"matching_mode\": \"auto\",\n  \"notes\": \"Burst kitchen sink pipe, please bring wrench and sealant.\",\n  \"urgency\": \"urgent\"\n}",
               "options": {
                 "raw": {
                   "language": "json"
@@ -1191,7 +1309,7 @@
           "response": []
         },
         {
-          "name": "Get Booking",
+          "name": "Get booking details",
           "request": {
             "method": "GET",
             "header": [],
@@ -1219,7 +1337,7 @@
           "response": []
         },
         {
-          "name": "Match Helpers",
+          "name": "Run AI helper matching for a booking",
           "request": {
             "method": "POST",
             "header": [],
@@ -1256,7 +1374,7 @@
           "response": []
         },
         {
-          "name": "Select Helper",
+          "name": "Select a specific helper in manual matching mode",
           "request": {
             "method": "POST",
             "header": [
@@ -1299,7 +1417,7 @@
           "response": []
         },
         {
-          "name": "Accept Booking",
+          "name": "Accept a pending booking offer (helper)",
           "request": {
             "method": "POST",
             "header": [],
@@ -1328,7 +1446,7 @@
           "response": []
         },
         {
-          "name": "Decline Booking",
+          "name": "Decline a pending booking offer (helper)",
           "request": {
             "method": "POST",
             "header": [],
@@ -1357,7 +1475,7 @@
           "response": []
         },
         {
-          "name": "Counter Offer Booking",
+          "name": "Submit 1-round \u00b130% price counter-offer (helper)",
           "request": {
             "method": "POST",
             "header": [
@@ -1389,7 +1507,7 @@
             "description": "Submit a 1-round helper counter-offer price within \u00b130% of the recommended price.",
             "body": {
               "mode": "raw",
-              "raw": "{\n  \"proposed_price\": 1.0\n}",
+              "raw": "{\n  \"proposed_price\": 12500.0\n}",
               "options": {
                 "raw": {
                   "language": "json"
@@ -1400,7 +1518,7 @@
           "response": []
         },
         {
-          "name": "Accept Counter Offer",
+          "name": "Accept a helper counter-offer (customer)",
           "request": {
             "method": "POST",
             "header": [],
@@ -1436,7 +1554,7 @@
           "response": []
         },
         {
-          "name": "Decline Counter Offer",
+          "name": "Decline a helper counter-offer (customer)",
           "request": {
             "method": "POST",
             "header": [],
@@ -1472,7 +1590,7 @@
           "response": []
         },
         {
-          "name": "Mark Booking En Route",
+          "name": "Mark helper en route to job location",
           "request": {
             "method": "POST",
             "header": [],
@@ -1501,7 +1619,7 @@
           "response": []
         },
         {
-          "name": "Start Booking",
+          "name": "Mark booking work in progress on arrival",
           "request": {
             "method": "POST",
             "header": [],
@@ -1530,7 +1648,7 @@
           "response": []
         },
         {
-          "name": "Complete Booking",
+          "name": "Complete booking and trigger 90/10 helper payout",
           "request": {
             "method": "POST",
             "header": [],
@@ -1559,7 +1677,7 @@
           "response": []
         },
         {
-          "name": "Reschedule Booking",
+          "name": "Reschedule a booking to a new future time",
           "request": {
             "method": "PATCH",
             "header": [
@@ -1602,7 +1720,7 @@
           "response": []
         },
         {
-          "name": "Cancel Booking",
+          "name": "Cancel a booking (auto-refunds if already paid)",
           "request": {
             "method": "POST",
             "header": [
@@ -1634,7 +1752,7 @@
             "description": "Cancel a booking from a cancellable state.",
             "body": {
               "mode": "raw",
-              "raw": "{\n  \"reason\": \"string\"\n}",
+              "raw": "{\n  \"reason\": \"Issue resolved before helper arrived.\"\n}",
               "options": {
                 "raw": {
                   "language": "json"
@@ -1650,7 +1768,7 @@
       "name": "Categories",
       "item": [
         {
-          "name": "List Categories",
+          "name": "List active service categories",
           "request": {
             "method": "GET",
             "header": [],
@@ -1678,7 +1796,7 @@
       "name": "Payments",
       "item": [
         {
-          "name": "List Banks",
+          "name": "List supported Nigerian banks",
           "request": {
             "method": "GET",
             "header": [],
@@ -1699,7 +1817,7 @@
           "response": []
         },
         {
-          "name": "Initiate Payment",
+          "name": "Initialize Paystack escrow checkout for a booking",
           "request": {
             "method": "POST",
             "header": [
@@ -1734,7 +1852,7 @@
           "response": []
         },
         {
-          "name": "Paystack Webhook",
+          "name": "Handle signed Paystack webhook events",
           "request": {
             "method": "POST",
             "header": [],
@@ -1758,7 +1876,7 @@
           "response": []
         },
         {
-          "name": "Get Booking Payment Summary",
+          "name": "Get payment and payout summary for a booking",
           "request": {
             "method": "GET",
             "header": [],
@@ -1787,7 +1905,7 @@
           "response": []
         },
         {
-          "name": "List My Payouts",
+          "name": "List authenticated helper payout history",
           "request": {
             "method": "GET",
             "header": [],
@@ -1827,7 +1945,7 @@
       "name": "Messaging",
       "item": [
         {
-          "name": "Issue Ws Ticket",
+          "name": "Mint single-use 30s WebSocket chat ticket",
           "request": {
             "method": "POST",
             "header": [],
@@ -1848,7 +1966,7 @@
           "response": []
         },
         {
-          "name": "List Conversations",
+          "name": "List booking chat conversations inbox",
           "request": {
             "method": "GET",
             "header": [],
@@ -1875,6 +1993,12 @@
                   "value": "20",
                   "disabled": true,
                   "description": ""
+                },
+                {
+                  "key": "include_archived",
+                  "value": "False",
+                  "disabled": true,
+                  "description": ""
                 }
               ]
             },
@@ -1883,7 +2007,7 @@
           "response": []
         },
         {
-          "name": "Get Conversation History",
+          "name": "Get paginated booking chat message history",
           "request": {
             "method": "GET",
             "header": [],
@@ -1925,7 +2049,7 @@
           "response": []
         },
         {
-          "name": "Send Text Message",
+          "name": "Send text message via REST fallback",
           "request": {
             "method": "POST",
             "header": [
@@ -1956,7 +2080,7 @@
             "description": "Send a text message in a booking conversation (REST fallback).",
             "body": {
               "mode": "raw",
-              "raw": "{\n  \"content\": \"string\"\n}",
+              "raw": "{\n  \"content\": \"I am at the estate gate, please let security know.\"\n}",
               "options": {
                 "raw": {
                   "language": "json"
@@ -1967,7 +2091,7 @@
           "response": []
         },
         {
-          "name": "Send Image Message",
+          "name": "Upload and send image attachment in chat",
           "request": {
             "method": "POST",
             "header": [],
@@ -2011,7 +2135,7 @@
           "response": []
         },
         {
-          "name": "Mark Messages Read",
+          "name": "Mark unread booking messages as read",
           "request": {
             "method": "POST",
             "header": [],
@@ -2045,7 +2169,7 @@
       "name": "Tracking",
       "item": [
         {
-          "name": "Issue Ws Ticket",
+          "name": "Mint single-use 30s live tracking WebSocket ticket",
           "request": {
             "method": "POST",
             "header": [],
@@ -2068,10 +2192,213 @@
       ]
     },
     {
+      "name": "Reviews",
+      "item": [
+        {
+          "name": "Submit post-completion review for a helper",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/api/v1/reviews",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "reviews"
+              ]
+            },
+            "description": "Submit a 1-5 star rating and optional comment for a completed booking.",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"booking_id\": \"00000000-0000-0000-0000-000000000000\",\n  \"rating\": 5,\n  \"comment\": \"Arrived in 20 minutes and fixed the kitchen leak cleanly.\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": []
+        }
+      ]
+    },
+    {
       "name": "Notifications",
       "item": [
         {
-          "name": "Get Preferences",
+          "name": "List in-app notifications and unread badge count",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{base_url}}/api/v1/notifications",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "notifications"
+              ],
+              "query": [
+                {
+                  "key": "unread_only",
+                  "value": "False",
+                  "disabled": true,
+                  "description": ""
+                },
+                {
+                  "key": "page",
+                  "value": "1",
+                  "disabled": true,
+                  "description": ""
+                },
+                {
+                  "key": "page_size",
+                  "value": "20",
+                  "disabled": true,
+                  "description": ""
+                }
+              ]
+            },
+            "description": "List paginated in-app notifications and total unread badge count."
+          },
+          "response": []
+        },
+        {
+          "name": "Mark all unread notifications as read",
+          "request": {
+            "method": "POST",
+            "header": [],
+            "url": {
+              "raw": "{{base_url}}/api/v1/notifications/read-all",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "notifications",
+                "read-all"
+              ]
+            },
+            "description": "Mark all unread notifications for the authenticated user as read."
+          },
+          "response": []
+        },
+        {
+          "name": "Mark a single notification as read",
+          "request": {
+            "method": "POST",
+            "header": [],
+            "url": {
+              "raw": "{{base_url}}/api/v1/notifications/:notification_id/read",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "notifications",
+                ":notification_id",
+                "read"
+              ],
+              "variable": [
+                {
+                  "key": "notification_id",
+                  "value": "00000000-0000-0000-0000-000000000000",
+                  "description": ""
+                }
+              ]
+            },
+            "description": "Mark a single notification as read."
+          },
+          "response": []
+        },
+        {
+          "name": "List active FCM device push tokens",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{base_url}}/api/v1/notifications/push-tokens",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "notifications",
+                "push-tokens"
+              ]
+            },
+            "description": "List active registered FCM push tokens for the authenticated user."
+          },
+          "response": []
+        },
+        {
+          "name": "Mint single-use 30s SSE notification stream ticket",
+          "request": {
+            "method": "POST",
+            "header": [],
+            "url": {
+              "raw": "{{base_url}}/api/v1/notifications/stream-ticket",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "notifications",
+                "stream-ticket"
+              ]
+            },
+            "description": "Issue a single-use 30-second Redis ticket for authenticating SSE EventSource streams."
+          },
+          "response": []
+        },
+        {
+          "name": "Subscribe to live notifications via Server-Sent Events (SSE)",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{base_url}}/api/v1/notifications/stream",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "notifications",
+                "stream"
+              ],
+              "query": [
+                {
+                  "key": "ticket",
+                  "value": "string",
+                  "disabled": false,
+                  "description": ""
+                }
+              ]
+            },
+            "description": "Stream real-time user notifications via Server-Sent Events (SSE).",
+            "auth": {
+              "type": "noauth"
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "Get per-channel notification preferences",
           "request": {
             "method": "GET",
             "header": [],
@@ -2092,7 +2419,7 @@
           "response": []
         },
         {
-          "name": "Update Preferences",
+          "name": "Update per-channel notification preferences",
           "request": {
             "method": "PUT",
             "header": [
@@ -2132,7 +2459,7 @@
       "name": "Admin",
       "item": [
         {
-          "name": "List Users",
+          "name": "List platform users (admin)",
           "request": {
             "method": "GET",
             "header": [],
@@ -2191,7 +2518,7 @@
           "response": []
         },
         {
-          "name": "Get User Detail",
+          "name": "Get full user detail (admin)",
           "request": {
             "method": "GET",
             "header": [],
@@ -2220,7 +2547,7 @@
           "response": []
         },
         {
-          "name": "Suspend User",
+          "name": "Suspend user account (admin)",
           "request": {
             "method": "POST",
             "header": [],
@@ -2250,7 +2577,7 @@
           "response": []
         },
         {
-          "name": "Activate User",
+          "name": "Reactivate suspended user account (admin)",
           "request": {
             "method": "POST",
             "header": [],
@@ -2280,7 +2607,7 @@
           "response": []
         },
         {
-          "name": "List Verifications",
+          "name": "List identity verification queue (admin)",
           "request": {
             "method": "GET",
             "header": [],
@@ -2327,7 +2654,7 @@
           "response": []
         },
         {
-          "name": "Approve Verification",
+          "name": "Approve pending identity verification (admin)",
           "request": {
             "method": "POST",
             "header": [],
@@ -2357,7 +2684,7 @@
           "response": []
         },
         {
-          "name": "Reject Verification",
+          "name": "Reject pending identity verification (admin)",
           "request": {
             "method": "POST",
             "header": [
@@ -2401,7 +2728,7 @@
           "response": []
         },
         {
-          "name": "List Categories",
+          "name": "List all service categories including inactive (admin)",
           "request": {
             "method": "GET",
             "header": [],
@@ -2430,7 +2757,7 @@
           "response": []
         },
         {
-          "name": "Create Category",
+          "name": "Create a new service category (admin)",
           "request": {
             "method": "POST",
             "header": [
@@ -2465,7 +2792,7 @@
           "response": []
         },
         {
-          "name": "Update Category",
+          "name": "Update or reactivate a service category (admin)",
           "request": {
             "method": "PUT",
             "header": [
@@ -2508,7 +2835,7 @@
           "response": []
         },
         {
-          "name": "Delete Category",
+          "name": "Soft-delete a service category (admin)",
           "request": {
             "method": "DELETE",
             "header": [],
@@ -2537,7 +2864,7 @@
           "response": []
         },
         {
-          "name": "List Bookings",
+          "name": "List all platform bookings with filters (admin)",
           "request": {
             "method": "GET",
             "header": [],
@@ -2596,7 +2923,7 @@
           "response": []
         },
         {
-          "name": "Get Booking Stats",
+          "name": "Get booking volume and status breakdown stats (admin)",
           "request": {
             "method": "GET",
             "header": [],

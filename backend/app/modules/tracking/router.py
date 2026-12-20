@@ -36,6 +36,7 @@ from app.modules.tracking.schemas import (
     WsPongEvent,
 )
 from app.modules.tracking.service import TrackingService
+from app.schemas.errors import error_responses
 from fastapi import APIRouter, Depends, FastAPI, Query, WebSocket
 from pydantic import TypeAdapter, ValidationError
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -121,7 +122,13 @@ async def _safe_close_ws(websocket: WebSocket, *, code: int, reason: str) -> Non
 # ─── REST Endpoints ───────────────────────────────────────────────────────────
 
 
-@router.post("/ws-ticket", response_model=TrackingWsTicketResponse, status_code=200)
+@router.post(
+    "/ws-ticket",
+    response_model=TrackingWsTicketResponse,
+    status_code=200,
+    summary="Mint single-use 30s live tracking WebSocket ticket",
+    responses=error_responses(401, 403),
+)
 async def issue_ws_ticket(
     current_user: Annotated[TokenPayload, Depends(get_current_user)],
     service: Annotated[TrackingService, Depends(_get_service)],

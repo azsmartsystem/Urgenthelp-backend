@@ -10,6 +10,7 @@ from app.db.session import get_db
 from app.modules.notifications.service import NotificationService, get_notification_service
 from app.modules.reviews.schemas import CreateReviewRequest, ReviewResponse
 from app.modules.reviews.service import ReviewService
+from app.schemas.errors import error_responses
 from fastapi import APIRouter, Depends
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -35,7 +36,25 @@ def _parse_user_id(current_user: TokenPayload) -> uuid.UUID:
         raise InvalidTokenError(detail="Token subject is not a valid UUID.") from exc
 
 
-@router.post("", response_model=ReviewResponse, status_code=201)
+@router.post(
+    "",
+    response_model=ReviewResponse,
+    status_code=201,
+    summary="Submit post-completion review for a helper",
+    responses=error_responses(
+        400,
+        401,
+        403,
+        404,
+        409,
+        422,
+        overrides={
+            409: (
+                "Review already submitted, booking not completed, or 14-day review window expired."
+            ),
+        },
+    ),
+)
 async def create_review(
     payload: CreateReviewRequest,
     current_user: Annotated[TokenPayload, Depends(get_current_user)],

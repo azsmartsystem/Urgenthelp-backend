@@ -46,6 +46,7 @@ from app.modules.messaging.schemas import (
 )
 from app.modules.messaging.service import MessagingService
 from app.modules.notifications.service import NotificationService, get_notification_service
+from app.schemas.errors import error_responses
 from fastapi import (
     APIRouter,
     Depends,
@@ -200,7 +201,13 @@ async def _safe_close_ws(websocket: WebSocket, *, code: int, reason: str) -> Non
 # ─── REST Endpoints ───────────────────────────────────────────────────────────
 
 
-@router.post("/ws-ticket", response_model=WsTicketResponse, status_code=200)
+@router.post(
+    "/ws-ticket",
+    response_model=WsTicketResponse,
+    status_code=200,
+    summary="Mint single-use 30s WebSocket chat ticket",
+    responses=error_responses(401, 403),
+)
 async def issue_ws_ticket(
     current_user: Annotated[TokenPayload, Depends(get_current_user)],
     service: Annotated[MessagingService, Depends(_get_service)],
@@ -209,7 +216,13 @@ async def issue_ws_ticket(
     return await service.issue_ws_ticket(user_id=_parse_user_id(current_user))
 
 
-@router.get("/conversations", response_model=PaginatedConversationsResponse, status_code=200)
+@router.get(
+    "/conversations",
+    response_model=PaginatedConversationsResponse,
+    status_code=200,
+    summary="List booking chat conversations inbox",
+    responses=error_responses(401, 422),
+)
 async def list_conversations(
     current_user: Annotated[TokenPayload, Depends(get_current_user)],
     service: Annotated[MessagingService, Depends(_get_service)],
@@ -226,7 +239,13 @@ async def list_conversations(
     )
 
 
-@router.get("/{booking_id}", response_model=ConversationHistoryResponse, status_code=200)
+@router.get(
+    "/{booking_id}",
+    response_model=ConversationHistoryResponse,
+    status_code=200,
+    summary="Get paginated booking chat message history",
+    responses=error_responses(401, 403, 404, 409, 422),
+)
 async def get_conversation_history(
     booking_id: uuid.UUID,
     current_user: Annotated[TokenPayload, Depends(get_current_user)],
@@ -243,7 +262,13 @@ async def get_conversation_history(
     )
 
 
-@router.post("/{booking_id}", response_model=MessageResponse, status_code=201)
+@router.post(
+    "/{booking_id}",
+    response_model=MessageResponse,
+    status_code=201,
+    summary="Send text message via REST fallback",
+    responses=error_responses(401, 403, 404, 409, 422),
+)
 async def send_text_message(
     booking_id: uuid.UUID,
     payload: SendMessageRequest,
@@ -258,7 +283,13 @@ async def send_text_message(
     )
 
 
-@router.post("/{booking_id}/image", response_model=MessageResponse, status_code=201)
+@router.post(
+    "/{booking_id}/image",
+    response_model=MessageResponse,
+    status_code=201,
+    summary="Upload and send image attachment in chat",
+    responses=error_responses(400, 401, 403, 404, 409, 413, 415),
+)
 async def send_image_message(
     booking_id: uuid.UUID,
     file: Annotated[UploadFile, File(...)],
@@ -275,7 +306,13 @@ async def send_image_message(
     )
 
 
-@router.post("/{booking_id}/read", response_model=MarkReadResponse, status_code=200)
+@router.post(
+    "/{booking_id}/read",
+    response_model=MarkReadResponse,
+    status_code=200,
+    summary="Mark unread booking messages as read",
+    responses=error_responses(401, 403, 404, 409),
+)
 async def mark_messages_read(
     booking_id: uuid.UUID,
     current_user: Annotated[TokenPayload, Depends(get_current_user)],

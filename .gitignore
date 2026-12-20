@@ -101,7 +101,7 @@ docker-compose.override.yml
 
 # Others
 DISCOVERY_NOTES.md
-PAYMENT_OPERATIONS_REPORT.md
+# PAYMENT_OPERATIONS_REPORT.md
 
 .mypy_cache
 .pytest_cache
@@ -115,3 +115,7 @@ notes.md
 .agent
 _bmad**
 BMAD_GUIDE.md
+ec2.md
+frontend/
+urgenthelp*
+design_decisions/

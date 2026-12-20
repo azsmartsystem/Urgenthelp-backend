@@ -34,6 +34,7 @@ from app.modules.users.schemas import (
     VerifyEmailResponse,
 )
 from app.modules.users.service import UserService
+from app.schemas.errors import error_responses
 from fastapi import APIRouter, BackgroundTasks, Depends, File, Form, UploadFile
 from pydantic import AnyHttpUrl
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -127,7 +128,13 @@ def _parse_user_id(current_user: TokenPayload) -> uuid.UUID:
         raise InvalidTokenError(detail="Token subject is not a valid UUID.") from exc
 
 
-@router.get("/me", response_model=UserProfileResponse, status_code=200)
+@router.get(
+    "/me",
+    response_model=UserProfileResponse,
+    status_code=200,
+    summary="Get authenticated user profile",
+    responses=error_responses(401, 404),
+)
 async def get_me(
     current_user: Annotated[TokenPayload, Depends(get_current_user)],
     service: Annotated[UserService, Depends(_get_service)],
@@ -136,7 +143,13 @@ async def get_me(
     return await service.get_me(user_id=_parse_user_id(current_user))
 
 
-@router.put("/me", response_model=UserProfileResponse, status_code=200)
+@router.put(
+    "/me",
+    response_model=UserProfileResponse,
+    status_code=200,
+    summary="Update authenticated user profile",
+    responses=error_responses(401, 404, 422),
+)
 async def update_profile(
     payload: UpdateProfileRequest,
     current_user: Annotated[TokenPayload, Depends(get_current_user)],
@@ -157,7 +170,13 @@ async def update_profile(
     )
 
 
-@router.post("/me/photo", response_model=UserProfileResponse, status_code=200)
+@router.post(
+    "/me/photo",
+    response_model=UserProfileResponse,
+    status_code=200,
+    summary="Upload profile photo",
+    responses=error_responses(400, 401, 413, 415),
+)
 async def upload_profile_photo(
     file: Annotated[UploadFile, File(...)],
     current_user: Annotated[TokenPayload, Depends(get_current_user)],
@@ -170,7 +189,13 @@ async def upload_profile_photo(
     )
 
 
-@router.post("/me/email", response_model=EmailVerificationResponse, status_code=200)
+@router.post(
+    "/me/email",
+    response_model=EmailVerificationResponse,
+    status_code=200,
+    summary="Add or change email and send verification OTP",
+    responses=error_responses(401, 409, 422, 429),
+)
 async def request_email_verification(
     payload: UpdateEmailRequest,
     current_user: Annotated[TokenPayload, Depends(get_current_user)],
@@ -183,7 +208,13 @@ async def request_email_verification(
     )
 
 
-@router.post("/me/email/verify", response_model=VerifyEmailResponse, status_code=200)
+@router.post(
+    "/me/email/verify",
+    response_model=VerifyEmailResponse,
+    status_code=200,
+    summary="Verify pending email address with OTP",
+    responses=error_responses(400, 401, 409, 422),
+)
 async def verify_email(
     payload: VerifyEmailRequest,
     current_user: Annotated[TokenPayload, Depends(get_current_user)],
@@ -196,7 +227,13 @@ async def verify_email(
     )
 
 
-@router.put("/me/fcm-token", response_model=PushTokenResponse, status_code=200)
+@router.put(
+    "/me/fcm-token",
+    response_model=PushTokenResponse,
+    status_code=200,
+    summary="Register or refresh FCM device push token",
+    responses=error_responses(401, 422),
+)
 async def register_fcm_token(
     payload: RegisterPushTokenRequest,
     current_user: Annotated[TokenPayload, Depends(get_current_user)],
@@ -209,7 +246,13 @@ async def register_fcm_token(
     )
 
 
-@router.delete("/me/fcm-token", response_model=UnregisterPushTokenResponse, status_code=200)
+@router.delete(
+    "/me/fcm-token",
+    response_model=UnregisterPushTokenResponse,
+    status_code=200,
+    summary="Unregister FCM device push token",
+    responses=error_responses(401, 422),
+)
 async def unregister_fcm_token(
     payload: UnregisterPushTokenRequest,
     current_user: Annotated[TokenPayload, Depends(get_current_user)],
@@ -222,7 +265,13 @@ async def unregister_fcm_token(
     )
 
 
-@router.post("/verify-identity", response_model=IdentityVerificationResponse, status_code=201)
+@router.post(
+    "/verify-identity",
+    response_model=IdentityVerificationResponse,
+    status_code=201,
+    summary="Upload government ID for KYC verification",
+    responses=error_responses(400, 401, 409, 413, 415),
+)
 async def submit_identity_verification(
     document_type: Annotated[IdentityDocumentType, Form(...)],
     file: Annotated[UploadFile, File(...)],

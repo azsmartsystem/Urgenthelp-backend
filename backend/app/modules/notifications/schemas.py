@@ -65,7 +65,11 @@ class DeliveryResult(AppBaseModel):
 class RegisterPushTokenRequest(AppBaseModel):
     """Register or refresh an FCM device token for web/android/ios."""
 
-    token: str = Field(min_length=10, max_length=512)
+    token: str = Field(
+        min_length=10,
+        max_length=512,
+        examples=["fcm_web_token_example_9f8e7d6c5b4a3210"],
+    )
     platform: PushPlatform = "web"
 
     @field_validator("token")

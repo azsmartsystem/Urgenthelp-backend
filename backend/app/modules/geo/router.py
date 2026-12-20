@@ -12,6 +12,7 @@ from app.core.security import TokenPayload, get_current_user
 from app.db.redis import get_redis
 from app.modules.geo.schemas import ReverseGeocodeResponse, RouteResponse
 from app.modules.geo.service import GeoService
+from app.schemas.errors import error_responses
 from fastapi import APIRouter, Depends, Query
 
 router = APIRouter()
@@ -57,6 +58,7 @@ def _parse_user_id(current_user: TokenPayload) -> uuid.UUID:
     response_model=ReverseGeocodeResponse,
     status_code=200,
     summary="Preview reverse-geocoded area/street from coordinates",
+    responses=error_responses(401, 422, 429),
 )
 async def reverse_geocode_preview(
     latitude: Annotated[float, Query(ge=-90.0, le=90.0, description="WGS84 latitude.")],
@@ -82,6 +84,7 @@ async def reverse_geocode_preview(
     response_model=RouteResponse,
     status_code=200,
     summary="Compute road route polyline and ETA between two coordinates",
+    responses=error_responses(401, 422, 429),
 )
 async def get_route(
     origin_lat: Annotated[float, Query(ge=-90.0, le=90.0, description="Origin WGS84 latitude.")],

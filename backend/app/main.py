@@ -31,10 +31,113 @@ from app.modules.tracking.manager import get_tracking_manager
 from app.modules.tracking.router import router as tracking_router
 from app.modules.tracking.router import ws_router as tracking_ws_router
 from app.modules.users.router import router as users_router
-from app.modules.wallet.router import router as wallet_router
 
 settings = get_settings()
 logger = structlog.get_logger(__name__)
+
+OPENAPI_TAGS: list[dict[str, str]] = [
+    {
+        "name": "Auth",
+        "description": (
+            "Phone validation, customer/helper registration, password login, OTP/email "
+            "verification, JWT refresh/logout, and verified-email password recovery."
+        ),
+    },
+    {
+        "name": "Users",
+        "description": (
+            "Authenticated user profile management, profile photo upload, email verification, "
+            "FCM push token registration, and government ID KYC submission."
+        ),
+    },
+    {
+        "name": "Helpers",
+        "description": (
+            "Dual-role helper activation, skills/radius/availability management, NUBAN payout "
+            "bank verification, helper job queue, nearby discovery, and public helper reviews."
+        ),
+    },
+    {
+        "name": "Categories",
+        "description": "Public catalog of active local-service categories and base NGN pricing.",
+    },
+    {
+        "name": "Bookings",
+        "description": (
+            "Full booking lifecycle: create with AI price recommendation, auto/manual AI matching, "
+            "InDrive 1-round ±30% counter-offer negotiation, accept/decline, en-route, start, "
+            "escrow-gated completion, reschedule, and cancellation."
+        ),
+    },
+    {
+        "name": "Payments",
+        "description": (
+            "Direct per-booking Paystack escrow checkout (customer-borne checkout fee in integer "
+            "kobo), HMAC-SHA512 webhook handler, 90/10 split payouts, and automatic refunds."
+        ),
+    },
+    {
+        "name": "Messaging",
+        "description": (
+            "Per-booking real-time chat via WebSocket (single-use 30s Redis ticket) and REST "
+            "fallbacks, private image attachments, read receipts, and 7-day post-close archiving."
+        ),
+    },
+    {
+        "name": "Tracking",
+        "description": (
+            "Live helper GPS tracking and route/ETA streaming via WebSocket (single-use 30s "
+            "ticket), active while a booking is in `en_route` status."
+        ),
+    },
+    {
+        "name": "Geo",
+        "description": "Stateless reverse-geocoding preview and road-route/ETA computation.",
+    },
+    {
+        "name": "Notifications",
+        "description": (
+            "In-app notification inbox, read markers, live SSE stream (single-use 30s ticket), "
+            "FCM push token listing, and per-channel notification preferences."
+        ),
+    },
+    {
+        "name": "Reviews",
+        "description": (
+            "Post-completion customer-to-helper 1-5 star ratings (14-day window) that "
+            "automatically recalculate helper average ratings and trust scores."
+        ),
+    },
+    {
+        "name": "Admin",
+        "description": (
+            "Admin-only dashboard APIs for user suspension/activation, KYC verification review, "
+            "service category CRUD, and booking overview/stats."
+        ),
+    },
+    {
+        "name": "Health",
+        "description": "Liveness probe and API version metadata.",
+    },
+]
+
+API_DESCRIPTION = (
+    "Backend REST, WebSocket, and Server-Sent Events (SSE) API for the **UrgentHelp** "
+    "local-services marketplace.\n\n"
+    "### Conventions\n"
+    "- **Authentication:** Pass `Authorization: Bearer <access_token>` on protected routes. "
+    "WebSockets (`/messages/ws/{booking_id}`, `/ws/tracking/{booking_id}`) and SSE "
+    "(`/notifications/stream`) use single-use 30-second Redis tickets minted via their "
+    "respective `POST .../ticket` endpoints.\n"
+    "- **Phone Numbers:** Nigerian phone numbers (`080...`, `+234...`, `234...`) are "
+    "normalized automatically to canonical `234XXXXXXXXXX`.\n"
+    "- **Payments & Escrow:** Direct per-booking Paystack checkout with integer kobo "
+    "precision (`amount_kobo`, `customer_fee_kobo`, `total_charged_kobo`). Booking "
+    "completion is gated on `paid` status (`402 PAYMENT_REQUIRED`) and triggers 90/10 "
+    "payout settlement.\n"
+    '- **Errors:** All domain errors return a uniform JSON envelope: `{"code": "...", '
+    '"detail": "...", "path": "..."}`.'
+)
 
 
 @asynccontextmanager
@@ -57,8 +160,9 @@ def create_application() -> FastAPI:
     # downstream calls (register_exception_handlers, include_router, etc.)
     application: FastAPI = FastAPI(
         title="UrgentHelp API",
-        description="Marketplace backend for UrgentHelp service platform",
+        description=API_DESCRIPTION,
         version="0.1.0",
+        openapi_tags=OPENAPI_TAGS,
         # Disable docs in production
         docs_url="/docs" if settings.ENVIRONMENT != "production" else None,
         redoc_url="/redoc" if settings.ENVIRONMENT != "production" else None,
@@ -103,7 +207,6 @@ def create_application() -> FastAPI:
         categories_router, prefix=f"{api_prefix}/categories", tags=["Categories"]
     )
     application.include_router(payments_router, prefix=f"{api_prefix}/payments", tags=["Payments"])
-    application.include_router(wallet_router, prefix=f"{api_prefix}/wallet", tags=["Wallet"])
     application.include_router(
         messaging_router, prefix=f"{api_prefix}/messages", tags=["Messaging"]
     )

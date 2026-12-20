@@ -104,7 +104,11 @@ class SendMessageRequest(AppBaseModel):
         extra="forbid",
     )
 
-    content: str = Field(min_length=1, max_length=MAX_TEXT_MESSAGE_LENGTH)
+    content: str = Field(
+        min_length=1,
+        max_length=MAX_TEXT_MESSAGE_LENGTH,
+        examples=["I am at the estate gate, please let security know."],
+    )
 
     @field_validator("content")
     @classmethod

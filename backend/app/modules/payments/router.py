@@ -20,6 +20,7 @@ from app.modules.payments.schemas import (
     WebhookAckResponse,
 )
 from app.modules.payments.service import PaymentService
+from app.schemas.errors import error_responses
 from fastapi import APIRouter, Depends, Header, Query, Request
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -56,7 +57,13 @@ def _parse_user_id(current_user: TokenPayload) -> uuid.UUID:
         raise InvalidTokenError(detail="Token subject is not a valid UUID.") from exc
 
 
-@router.get("/banks", response_model=list[BankResponse], status_code=200)
+@router.get(
+    "/banks",
+    response_model=list[BankResponse],
+    status_code=200,
+    summary="List supported Nigerian banks",
+    responses=error_responses(401, 502),
+)
 async def list_banks(
     _current_user: Annotated[TokenPayload, Depends(get_current_user)],
     service: Annotated[PaymentService, Depends(_get_service)],
@@ -65,7 +72,21 @@ async def list_banks(
     return await service.list_banks()
 
 
-@router.post("/initiate", response_model=InitiatePaymentResponse, status_code=200)
+@router.post(
+    "/initiate",
+    response_model=InitiatePaymentResponse,
+    status_code=200,
+    summary="Initialize Paystack escrow checkout for a booking",
+    responses=error_responses(
+        401,
+        403,
+        404,
+        409,
+        422,
+        502,
+        overrides={409: "Booking is already paid or not in a payable state."},
+    ),
+)
 async def initiate_payment(
     payload: InitiatePaymentRequest,
     current_user: Annotated[TokenPayload, Depends(get_current_user)],
@@ -78,7 +99,17 @@ async def initiate_payment(
     )
 
 
-@router.post("/webhook", response_model=WebhookAckResponse, status_code=200)
+@router.post(
+    "/webhook",
+    response_model=WebhookAckResponse,
+    status_code=200,
+    summary="Handle signed Paystack webhook events",
+    responses=error_responses(
+        400,
+        401,
+        overrides={401: "Invalid or missing Paystack HMAC-SHA512 webhook signature."},
+    ),
+)
 async def paystack_webhook(
     request: Request,
     service: Annotated[PaymentService, Depends(_get_service)],
@@ -98,6 +129,8 @@ async def paystack_webhook(
     "/bookings/{booking_id}",
     response_model=BookingPaymentSummaryResponse,
     status_code=200,
+    summary="Get payment and payout summary for a booking",
+    responses=error_responses(401, 403, 404),
 )
 async def get_booking_payment_summary(
     booking_id: uuid.UUID,
@@ -111,7 +144,13 @@ async def get_booking_payment_summary(
     )
 
 
-@router.get("/payouts", response_model=PaginatedPayoutsResponse, status_code=200)
+@router.get(
+    "/payouts",
+    response_model=PaginatedPayoutsResponse,
+    status_code=200,
+    summary="List authenticated helper payout history",
+    responses=error_responses(401, 403, 422),
+)
 async def list_my_payouts(
     current_user: Annotated[TokenPayload, Depends(get_current_user)],
     service: Annotated[PaymentService, Depends(_get_service)],

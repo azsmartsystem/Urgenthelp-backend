@@ -12,8 +12,12 @@ class CreateReviewRequest(AppBaseModel):
     """Customer submission payload for rating and reviewing a completed booking."""
 
     booking_id: Annotated[uuid.UUID, Strict(False)]
-    rating: int = Field(ge=1, le=5)
-    comment: str | None = Field(default=None, max_length=1000)
+    rating: int = Field(ge=1, le=5, examples=[5])
+    comment: str | None = Field(
+        default=None,
+        max_length=1000,
+        examples=["Arrived in 20 minutes and fixed the kitchen leak cleanly."],
+    )
 
     @field_validator("comment")
     @classmethod

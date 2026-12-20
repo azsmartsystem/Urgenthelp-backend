@@ -18,7 +18,7 @@
 
 ### M2: Core Booking Flow + Payments
 
-**Status:** 🔄 IN PROGRESS
+**Status:** 🔄 IN PROGRESS *(Backend E2E & Docs complete — live provider smoke test + demo video pending)*
 **Deadline:** December 1, 2026 (4 weeks)
 **Deliverable:** Customer can create booking, match with helper, chat, and pay end-to-end.
 
@@ -410,33 +410,34 @@
 
 #### 🎯 Tasks 007
 
-- [ ] **End-to-End Flow Test**
-  - [ ] Register customer + helper
-  - [ ] Customer creates booking → AI matches helper → helper accepts → completes → payment → review
-  - [ ] Verify every state transition, notification, and wallet balance
+- [x] **End-to-End Flow Test** *(Done — Dec 20)*
+  - [x] Register & verify customer + helper (canonical Nigerian phone, JWT pair, FCM tokens)
+  - [x] Full cross-module Postgres + Redis E2E (`tests/integration/test_m2_e2e.py`): KYC + admin approval → NUBAN bank verify → create booking (AI pricing) → AI matching → InDrive ±30% counter-offer haggle → real-time WS chat & offline-only FCM push suppression → `en_route` → `start` → `402` unpaid escrow gate → Paystack checkout (at agreed price + grossed-up fee) & signed HMAC-SHA512 webhooks → `complete` → 90/10 split payout settlement → 5-star review & trust score update → notification inbox + admin stats
+  - [x] Paid-booking cancellation branch (`accepted → cancelled`) verifying automatic Paystack refund, `refund.processed` webhook, and read-only chat lock
   - **Est. Time:** 6h | **Blocker?** ❌ None
 
-- [ ] **Fraud Engine Integration**
-  - [ ] Run `run_fraud_check()` on registration and on booking creation
-  - [ ] Auto-suspend on `critical` severity flags
-  - [ ] Log all fraud events to admin dashboard
+- [ ] **Fraud Engine Integration** *(Deferred to Week 10 Security Hardening — see `design_decisions/ARCH-002-deferring-fraud-engine-and-deterministic-m2-e2e.md`)*
+  - [ ] Refactor `fraud.py` to event-scoped checks with minimum sample floors and shadow-mode logging alongside Redis rate limiting
+  - [ ] Auto-suspend only on confirmed critical abuse; expose admin audit feed
   - **Est. Time:** 3h | **Blocker?** ❌ None
 
-- [ ] **API Documentation Polish**
-  - [ ] All endpoints have descriptions, example payloads, and error responses in docstrings
-  - [ ] FastAPI auto-docs at `/docs` is comprehensive enough for frontend team
+- [x] **API Documentation Polish** *(Done — Dec 20)*
+  - [x] Removed obsolete `/api/v1/wallet` placeholder stub and unused `InsufficientWalletBalanceError`
+  - [x] Added shared `ErrorResponse` + `error_responses()` map, concise summaries, and OpenAPI tags across all 12 routers + realistic Nigerian request examples
+  - [x] Regenerated `backend/UrgentHelp.postman_collection.json` (80 requests across 13 folders) directly from FastAPI's OpenAPI schema
   - **Est. Time:** 3h | **Blocker?** ❌ None
 
 - [ ] **M2 Review Prep**
-  - [ ] Full test run: `uv run pytest --cov` ≥ 80%
-  - [ ] mypy strict clean: `uv run mypy app/`
+  - [x] Full test run: `uv run pytest --cov` ≥ 80% *(95%+ coverage, all unit + Postgres/Redis integration tests passing)*
+  - [x] mypy strict clean: `uv run mypy` *(125 files, zero errors)* + `ruff check` & `ruff format` clean
+  - [ ] Run manual live smoke test with real Twilio, Paystack, and Firebase FCM accounts
   - [ ] Record end-to-end demo video
-  - [ ] Update this tracker
+  - [x] Update this tracker
   - **Est. Time:** 4h | **Blocker?** ❌ None
 
 **Week 8 Goals:**
 
-- [ ] Complete booking lifecycle working end-to-end, tested
+- [x] Complete booking lifecycle working end-to-end, tested
 - [ ] Demo video recorded for M2 submission
 
 ---
@@ -498,6 +499,12 @@
   - [ ] Implement via FastAPI middleware using Redis
   - **Est. Time:** 4h | **Blocker?** ❌ None
 
+- [ ] **Fraud Engine Integration (`run_fraud_check()`)** *(Moved from Week 8 — see `design_decisions/ARCH-002-deferring-fraud-engine-and-deterministic-m2-e2e.md`)*
+  - [ ] Refactor `app/engines/fraud.py` to event-scoped rules with minimum sample floors (remove `<24h` new-account hard block)
+  - [ ] Wire `run_fraud_check()` in shadow mode on registration, booking creation, payment failures, cancellations, reviews, and GPS pings
+  - [ ] Persist `fraud_events` audit log + `GET /api/v1/admin/fraud-events` dashboard endpoint; auto-suspend only on confirmed critical abuse
+  - **Est. Time:** 3h | **Blocker?** ❌ None
+
 - [ ] **Input Sanitisation Review**
   - [ ] Audit all `str` fields for max_length constraints
   - [ ] Confirm all file upload endpoints validate MIME type + file size
@@ -519,6 +526,7 @@
 **Week 10 Goals:**
 
 - [ ] OTP brute-force protected
+- [ ] Fraud engine (`run_fraud_check()`) wired in shadow mode with event-scoped rules
 - [ ] Sentry capturing errors in staging
 - [ ] Security audit complete
 
@@ -617,10 +625,10 @@
 | W4 | 17h | — | ✅ Admin APIs (users, KYC, categories, bookings/stats, CLI) | Done Nov 29 |
 | W5 | 18h | — | ✅ Direct Paystack escrow, bank gate, 90/10 payout, refunds | Done Nov 29 |
 | W6 | 12h | — | ✅ Real-time WS chat, Redis Pub/Sub & presence, media, 24h grace, 7d inbox archive, admin audit | Done Dec 1 (updated Dec 17) |
-| W7 | 10h | — | ⏳ | |
-| W8 | 16h | — | ⏳ | |
+| W7 | 10h | — | ✅ FCM push, multi-device tokens, in-app inbox, live SSE, reviews & trust score | Done Dec 18 |
+| W8 | 16h | — | ✅ Full M2 E2E Postgres+Redis suite, OpenAPI `/docs` + Postman polish, wallet stub removed (fraud wiring deferred to W10) | Done Dec 20 (live smoke + demo video pending) |
 | W9 | 10h | — | ⏳ | |
-| W10 | 11h | — | ⏳ | |
+| W10 | 14h | — | ⏳ | Includes Fraud Engine (`run_fraud_check()`) moved from W8 |
 | W11 | 14h | — | ⏳ | |
 | W12–13 | 19h | — | ⏳ | |
 | **TOTAL** | **~185h** | — | — | Budget: ~260h |
@@ -653,9 +661,9 @@
 ## 🔑 CREDENTIALS & KEYS NEEDED FROM CLIENT
 
 - [x] Paystack Secret Key (live)
-- [ ] Firebase Service Account JSON
+- [x] Firebase Service Account JSON
 - [ ] Google Maps API Key
-- [ ] SMS Provider account (Termii / Twilio)
+- [x] SMS Provider account (Termii / Twilio)
 - [x] AWS S3 or Cloudflare R2 credentials
 - [x] Domain name + SSL (for production)
 - [x] Cloud server access (Railway / AWS)

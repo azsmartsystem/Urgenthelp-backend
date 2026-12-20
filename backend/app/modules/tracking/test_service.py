@@ -81,6 +81,7 @@ def _make_booking(
         recommended_price=6000.0,
         max_price=8000.0,
         agreed_price=6000.0,
+        customer_offer_price=None,
         cancellation_reason=None,
         cancelled_by=None,
         completed_at=None,

@@ -31,6 +31,7 @@ from app.modules.payments.router import _get_service as _get_payment_service
 from app.modules.payments.service import PaymentService
 from app.modules.tracking.manager import TrackingManager, get_tracking_manager
 from app.modules.tracking.service import RedisTrackingLifecycleHook
+from app.schemas.errors import error_responses
 from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -65,7 +66,13 @@ def _parse_user_id(current_user: TokenPayload) -> uuid.UUID:
         raise InvalidTokenError(detail="Token subject is not a valid UUID.") from exc
 
 
-@router.post("", response_model=CreateBookingResponse, status_code=201)
+@router.post(
+    "",
+    response_model=CreateBookingResponse,
+    status_code=201,
+    summary="Create a new booking with AI price recommendation",
+    responses=error_responses(400, 401, 403, 404, 422),
+)
 async def create_booking(
     payload: CreateBookingRequest,
     current_user: Annotated[TokenPayload, Depends(get_current_user)],
@@ -78,7 +85,13 @@ async def create_booking(
     )
 
 
-@router.get("", response_model=PaginatedBookingsResponse, status_code=200)
+@router.get(
+    "",
+    response_model=PaginatedBookingsResponse,
+    status_code=200,
+    summary="List authenticated customer bookings",
+    responses=error_responses(401, 422),
+)
 async def list_customer_bookings(
     current_user: Annotated[TokenPayload, Depends(get_current_user)],
     service: Annotated[BookingService, Depends(_get_service)],
@@ -112,7 +125,13 @@ async def list_customer_bookings(
     )
 
 
-@router.get("/{booking_id}", response_model=BookingResponse, status_code=200)
+@router.get(
+    "/{booking_id}",
+    response_model=BookingResponse,
+    status_code=200,
+    summary="Get booking details",
+    responses=error_responses(401, 403, 404),
+)
 async def get_booking(
     booking_id: uuid.UUID,
     current_user: Annotated[TokenPayload, Depends(get_current_user)],
@@ -125,7 +144,13 @@ async def get_booking(
     )
 
 
-@router.post("/{booking_id}/match", response_model=MatchBookingResponse, status_code=200)
+@router.post(
+    "/{booking_id}/match",
+    response_model=MatchBookingResponse,
+    status_code=200,
+    summary="Run AI helper matching for a booking",
+    responses=error_responses(401, 403, 404, 409),
+)
 async def match_helpers(
     booking_id: uuid.UUID,
     current_user: Annotated[TokenPayload, Depends(get_current_user)],
@@ -140,7 +165,13 @@ async def match_helpers(
     )
 
 
-@router.post("/{booking_id}/select-helper", response_model=BookingResponse, status_code=200)
+@router.post(
+    "/{booking_id}/select-helper",
+    response_model=BookingResponse,
+    status_code=200,
+    summary="Select a specific helper in manual matching mode",
+    responses=error_responses(400, 401, 403, 404, 409, 422),
+)
 async def select_helper(
     booking_id: uuid.UUID,
     payload: SelectHelperRequest,
@@ -155,7 +186,23 @@ async def select_helper(
     )
 
 
-@router.post("/{booking_id}/accept", response_model=BookingResponse, status_code=200)
+@router.post(
+    "/{booking_id}/accept",
+    response_model=BookingResponse,
+    status_code=200,
+    summary="Accept a pending booking offer (helper)",
+    responses=error_responses(
+        401,
+        403,
+        404,
+        409,
+        422,
+        overrides={
+            409: "Offer already claimed, helper already busy, or invalid booking state.",
+            422: "Helper must verify a Nigerian payout bank account before accepting bookings.",
+        },
+    ),
+)
 async def accept_booking(
     booking_id: uuid.UUID,
     current_user: Annotated[TokenPayload, Depends(get_current_user)],
@@ -168,7 +215,13 @@ async def accept_booking(
     )
 
 
-@router.post("/{booking_id}/decline", response_model=BookingResponse, status_code=200)
+@router.post(
+    "/{booking_id}/decline",
+    response_model=BookingResponse,
+    status_code=200,
+    summary="Decline a pending booking offer (helper)",
+    responses=error_responses(401, 403, 404, 409),
+)
 async def decline_booking(
     booking_id: uuid.UUID,
     current_user: Annotated[TokenPayload, Depends(get_current_user)],
@@ -181,7 +234,13 @@ async def decline_booking(
     )
 
 
-@router.post("/{booking_id}/counter-offer", response_model=BookingResponse, status_code=200)
+@router.post(
+    "/{booking_id}/counter-offer",
+    response_model=BookingResponse,
+    status_code=200,
+    summary="Submit 1-round ±30% price counter-offer (helper)",
+    responses=error_responses(400, 401, 403, 404, 409, 422),
+)
 async def counter_offer_booking(
     booking_id: uuid.UUID,
     payload: CounterOfferRequest,
@@ -200,6 +259,8 @@ async def counter_offer_booking(
     "/{booking_id}/offers/{offer_id}/accept",
     response_model=BookingResponse,
     status_code=200,
+    summary="Accept a helper counter-offer (customer)",
+    responses=error_responses(401, 403, 404, 409),
 )
 async def accept_counter_offer(
     booking_id: uuid.UUID,
@@ -219,6 +280,8 @@ async def accept_counter_offer(
     "/{booking_id}/offers/{offer_id}/decline",
     response_model=BookingResponse,
     status_code=200,
+    summary="Decline a helper counter-offer (customer)",
+    responses=error_responses(401, 403, 404, 409),
 )
 async def decline_counter_offer(
     booking_id: uuid.UUID,
@@ -234,7 +297,13 @@ async def decline_counter_offer(
     )
 
 
-@router.post("/{booking_id}/en-route", response_model=BookingResponse, status_code=200)
+@router.post(
+    "/{booking_id}/en-route",
+    response_model=BookingResponse,
+    status_code=200,
+    summary="Mark helper en route to job location",
+    responses=error_responses(401, 403, 404, 409),
+)
 async def mark_booking_en_route(
     booking_id: uuid.UUID,
     current_user: Annotated[TokenPayload, Depends(get_current_user)],
@@ -247,7 +316,13 @@ async def mark_booking_en_route(
     )
 
 
-@router.post("/{booking_id}/start", response_model=BookingResponse, status_code=200)
+@router.post(
+    "/{booking_id}/start",
+    response_model=BookingResponse,
+    status_code=200,
+    summary="Mark booking work in progress on arrival",
+    responses=error_responses(401, 403, 404, 409),
+)
 async def start_booking(
     booking_id: uuid.UUID,
     current_user: Annotated[TokenPayload, Depends(get_current_user)],
@@ -260,7 +335,20 @@ async def start_booking(
     )
 
 
-@router.post("/{booking_id}/complete", response_model=BookingResponse, status_code=200)
+@router.post(
+    "/{booking_id}/complete",
+    response_model=BookingResponse,
+    status_code=200,
+    summary="Complete booking and trigger 90/10 helper payout",
+    responses=error_responses(
+        401,
+        402,
+        403,
+        404,
+        409,
+        overrides={402: "Booking payment must be settled before marking the job complete."},
+    ),
+)
 async def complete_booking(
     booking_id: uuid.UUID,
     current_user: Annotated[TokenPayload, Depends(get_current_user)],
@@ -273,7 +361,13 @@ async def complete_booking(
     )
 
 
-@router.patch("/{booking_id}/reschedule", response_model=BookingResponse, status_code=200)
+@router.patch(
+    "/{booking_id}/reschedule",
+    response_model=BookingResponse,
+    status_code=200,
+    summary="Reschedule a booking to a new future time",
+    responses=error_responses(400, 401, 403, 404, 409, 422),
+)
 async def reschedule_booking(
     booking_id: uuid.UUID,
     payload: RescheduleBookingRequest,
@@ -288,7 +382,13 @@ async def reschedule_booking(
     )
 
 
-@router.post("/{booking_id}/cancel", response_model=BookingResponse, status_code=200)
+@router.post(
+    "/{booking_id}/cancel",
+    response_model=BookingResponse,
+    status_code=200,
+    summary="Cancel a booking (auto-refunds if already paid)",
+    responses=error_responses(401, 403, 404, 409, 422),
+)
 async def cancel_booking(
     booking_id: uuid.UUID,
     current_user: Annotated[TokenPayload, Depends(get_current_user)],

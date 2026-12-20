@@ -286,13 +286,6 @@ class PaymentFailedError(UrgentHelpError):
 
 
 @dataclass
-class InsufficientWalletBalanceError(UrgentHelpError):
-    code: str = "WALLET_INSUFFICIENT_BALANCE"
-    detail: str = "Insufficient wallet balance to complete this transaction."
-    status_code: int = status.HTTP_402_PAYMENT_REQUIRED
-
-
-@dataclass
 class PaymentNotFoundError(UrgentHelpError):
     code: str = "PAYMENT_NOT_FOUND"
     detail: str = "Payment record not found."

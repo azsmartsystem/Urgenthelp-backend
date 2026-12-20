@@ -28,6 +28,7 @@ from app.modules.payments.schemas import HelperBankAccountResponse, SetHelperBan
 from app.modules.payments.service import PaymentService
 from app.modules.reviews.schemas import PaginatedHelperReviewsResponse
 from app.modules.reviews.service import ReviewService
+from app.schemas.errors import error_responses
 from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -76,7 +77,13 @@ def _parse_user_id(current_user: TokenPayload) -> uuid.UUID:
         raise InvalidTokenError(detail="Token subject is not a valid UUID.") from exc
 
 
-@router.post("/become", response_model=HelperProfileResponse, status_code=200)
+@router.post(
+    "/become",
+    response_model=HelperProfileResponse,
+    status_code=200,
+    summary="Activate helper capability on current account",
+    responses=error_responses(401, 403, 404),
+)
 async def become_helper(
     current_user: Annotated[TokenPayload, Depends(get_current_user)],
     service: Annotated[HelperService, Depends(_get_service)],
@@ -85,7 +92,13 @@ async def become_helper(
     return await service.become_helper(user_id=_parse_user_id(current_user))
 
 
-@router.get("/me", response_model=HelperProfileResponse, status_code=200)
+@router.get(
+    "/me",
+    response_model=HelperProfileResponse,
+    status_code=200,
+    summary="Get authenticated helper profile",
+    responses=error_responses(401, 403, 404),
+)
 async def get_my_helper_profile(
     current_user: Annotated[TokenPayload, Depends(get_current_user)],
     service: Annotated[HelperService, Depends(_get_service)],
@@ -94,7 +107,13 @@ async def get_my_helper_profile(
     return await service.get_my_profile(user_id=_parse_user_id(current_user))
 
 
-@router.put("/me", response_model=HelperProfileResponse, status_code=200)
+@router.put(
+    "/me",
+    response_model=HelperProfileResponse,
+    status_code=200,
+    summary="Update helper skills, radius, availability, and bio",
+    responses=error_responses(400, 401, 403, 404, 422),
+)
 async def update_my_helper_profile(
     payload: UpdateHelperProfileRequest,
     current_user: Annotated[TokenPayload, Depends(get_current_user)],
@@ -107,7 +126,13 @@ async def update_my_helper_profile(
     )
 
 
-@router.get("/me/bank-account", response_model=HelperBankAccountResponse, status_code=200)
+@router.get(
+    "/me/bank-account",
+    response_model=HelperBankAccountResponse,
+    status_code=200,
+    summary="Get helper payout bank account summary",
+    responses=error_responses(401, 403, 404),
+)
 async def get_my_bank_account(
     current_user: Annotated[TokenPayload, Depends(get_current_user)],
     payment_service: Annotated[PaymentService, Depends(_get_payment_service)],
@@ -116,7 +141,13 @@ async def get_my_bank_account(
     return await payment_service.get_helper_bank_account(helper_id=_parse_user_id(current_user))
 
 
-@router.put("/me/bank-account", response_model=HelperBankAccountResponse, status_code=200)
+@router.put(
+    "/me/bank-account",
+    response_model=HelperBankAccountResponse,
+    status_code=200,
+    summary="Verify Nigerian NUBAN bank account for payouts",
+    responses=error_responses(400, 401, 403, 422, 502),
+)
 async def set_my_bank_account(
     payload: SetHelperBankAccountRequest,
     current_user: Annotated[TokenPayload, Depends(get_current_user)],
@@ -129,7 +160,13 @@ async def set_my_bank_account(
     )
 
 
-@router.get("/me/bookings", response_model=PaginatedBookingsResponse, status_code=200)
+@router.get(
+    "/me/bookings",
+    response_model=PaginatedBookingsResponse,
+    status_code=200,
+    summary="List helper job queue and pending offers",
+    responses=error_responses(401, 403, 422),
+)
 async def list_my_helper_bookings(
     current_user: Annotated[TokenPayload, Depends(get_current_user)],
     service: Annotated[BookingService, Depends(_get_booking_service)],
@@ -163,7 +200,13 @@ async def list_my_helper_bookings(
     )
 
 
-@router.get("/nearby", response_model=list[NearbyHelperResponse], status_code=200)
+@router.get(
+    "/nearby",
+    response_model=list[NearbyHelperResponse],
+    status_code=200,
+    summary="Find nearby helpers sorted by availability and distance",
+    responses=error_responses(422),
+)
 async def get_helpers_nearby(
     latitude: Annotated[float, Query(ge=-90.0, le=90.0)],
     longitude: Annotated[float, Query(ge=-180.0, le=180.0)],
@@ -187,7 +230,13 @@ async def get_helpers_nearby(
     )
 
 
-@router.get("/{helper_id}/reviews", response_model=PaginatedHelperReviewsResponse, status_code=200)
+@router.get(
+    "/{helper_id}/reviews",
+    response_model=PaginatedHelperReviewsResponse,
+    status_code=200,
+    summary="List public reviews and aggregate rating for a helper",
+    responses=error_responses(404, 422),
+)
 async def list_helper_reviews(
     helper_id: uuid.UUID,
     service: Annotated[ReviewService, Depends(_get_review_service)],

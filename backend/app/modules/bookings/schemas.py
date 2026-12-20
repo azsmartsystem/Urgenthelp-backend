@@ -46,6 +46,20 @@ class CreateBookingRequest(AppBaseModel):
         strict=True,
         populate_by_name=True,
         extra="forbid",
+        json_schema_extra={
+            "examples": [
+                {
+                    "category_id": "00000000-0000-0000-0000-000000000000",
+                    "address": "14 Admiralty Way, Lekki Phase 1, Lagos",
+                    "latitude": 6.4474,
+                    "longitude": 3.4723,
+                    "urgency": "urgent",
+                    "duration_hours": 2.0,
+                    "matching_mode": "auto",
+                    "notes": "Burst kitchen sink pipe, please bring wrench and sealant.",
+                }
+            ]
+        },
     )
 
     category_id: Annotated[uuid.UUID, Strict(False)]
@@ -130,7 +144,11 @@ class CancelBookingRequest(AppBaseModel):
         extra="forbid",
     )
 
-    reason: str | None = Field(default=None, max_length=500)
+    reason: str | None = Field(
+        default=None,
+        max_length=500,
+        examples=["Issue resolved before helper arrived."],
+    )
 
     @field_validator("reason")
     @classmethod
@@ -151,7 +169,7 @@ class CounterOfferRequest(AppBaseModel):
         extra="forbid",
     )
 
-    proposed_price: float = Field(gt=0.0)
+    proposed_price: float = Field(gt=0.0, examples=[12500.0])
 
 
 class PriceRangeSchema(AppBaseModel):

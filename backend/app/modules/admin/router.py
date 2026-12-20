@@ -33,6 +33,7 @@ from app.modules.notifications.service import (
     get_notification_service,
 )
 from app.modules.users.schemas import VerificationStatus
+from app.schemas.errors import error_responses
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query
 from pydantic import AnyHttpUrl
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -116,7 +117,13 @@ def _parse_admin_id(current_admin: TokenPayload) -> uuid.UUID:
 # ─── Users ────────────────────────────────────────────────────────────────────
 
 
-@router.get("/users", response_model=PaginatedAdminUsersResponse, status_code=200)
+@router.get(
+    "/users",
+    response_model=PaginatedAdminUsersResponse,
+    status_code=200,
+    summary="List platform users (admin)",
+    responses=error_responses(401, 403, 422),
+)
 async def list_users(
     _current_admin: Annotated[TokenPayload, RequireAdmin],
     service: Annotated[AdminService, Depends(_get_service)],
@@ -138,7 +145,13 @@ async def list_users(
     )
 
 
-@router.get("/users/{user_id}", response_model=AdminUserDetailResponse, status_code=200)
+@router.get(
+    "/users/{user_id}",
+    response_model=AdminUserDetailResponse,
+    status_code=200,
+    summary="Get full user detail (admin)",
+    responses=error_responses(401, 403, 404),
+)
 async def get_user_detail(
     user_id: uuid.UUID,
     _current_admin: Annotated[TokenPayload, RequireAdmin],
@@ -148,7 +161,13 @@ async def get_user_detail(
     return await service.get_user_detail(user_id=user_id)
 
 
-@router.post("/users/{user_id}/suspend", response_model=AdminUserActionResponse, status_code=200)
+@router.post(
+    "/users/{user_id}/suspend",
+    response_model=AdminUserActionResponse,
+    status_code=200,
+    summary="Suspend user account (admin)",
+    responses=error_responses(400, 401, 403, 404, 409),
+)
 async def suspend_user(
     user_id: uuid.UUID,
     current_admin: Annotated[TokenPayload, RequireAdmin],
@@ -161,7 +180,13 @@ async def suspend_user(
     )
 
 
-@router.post("/users/{user_id}/activate", response_model=AdminUserActionResponse, status_code=200)
+@router.post(
+    "/users/{user_id}/activate",
+    response_model=AdminUserActionResponse,
+    status_code=200,
+    summary="Reactivate suspended user account (admin)",
+    responses=error_responses(400, 401, 403, 404, 409),
+)
 async def activate_user(
     user_id: uuid.UUID,
     current_admin: Annotated[TokenPayload, RequireAdmin],
@@ -177,7 +202,13 @@ async def activate_user(
 # ─── Identity Verifications ───────────────────────────────────────────────────
 
 
-@router.get("/verifications", response_model=PaginatedAdminVerificationsResponse, status_code=200)
+@router.get(
+    "/verifications",
+    response_model=PaginatedAdminVerificationsResponse,
+    status_code=200,
+    summary="List identity verification queue (admin)",
+    responses=error_responses(401, 403, 422),
+)
 async def list_verifications(
     _current_admin: Annotated[TokenPayload, RequireAdmin],
     service: Annotated[AdminService, Depends(_get_service)],
@@ -199,6 +230,8 @@ async def list_verifications(
     "/verifications/{verification_id}/approve",
     response_model=AdminVerificationItem,
     status_code=200,
+    summary="Approve pending identity verification (admin)",
+    responses=error_responses(401, 403, 404, 409),
 )
 async def approve_verification(
     verification_id: uuid.UUID,
@@ -216,6 +249,8 @@ async def approve_verification(
     "/verifications/{verification_id}/reject",
     response_model=AdminVerificationItem,
     status_code=200,
+    summary="Reject pending identity verification (admin)",
+    responses=error_responses(401, 403, 404, 409, 422),
 )
 async def reject_verification(
     verification_id: uuid.UUID,
@@ -234,7 +269,13 @@ async def reject_verification(
 # ─── Service Categories ───────────────────────────────────────────────────────
 
 
-@router.get("/categories", response_model=list[CategoryResponse], status_code=200)
+@router.get(
+    "/categories",
+    response_model=list[CategoryResponse],
+    status_code=200,
+    summary="List all service categories including inactive (admin)",
+    responses=error_responses(401, 403),
+)
 async def list_categories(
     _current_admin: Annotated[TokenPayload, RequireAdmin],
     service: Annotated[AdminService, Depends(_get_service)],
@@ -244,7 +285,13 @@ async def list_categories(
     return await service.list_categories(include_inactive=include_inactive)
 
 
-@router.post("/categories", response_model=CategoryResponse, status_code=201)
+@router.post(
+    "/categories",
+    response_model=CategoryResponse,
+    status_code=201,
+    summary="Create a new service category (admin)",
+    responses=error_responses(401, 403, 409, 422),
+)
 async def create_category(
     payload: CreateCategoryRequest,
     current_admin: Annotated[TokenPayload, RequireAdmin],
@@ -257,7 +304,13 @@ async def create_category(
     )
 
 
-@router.put("/categories/{category_id}", response_model=CategoryResponse, status_code=200)
+@router.put(
+    "/categories/{category_id}",
+    response_model=CategoryResponse,
+    status_code=200,
+    summary="Update or reactivate a service category (admin)",
+    responses=error_responses(401, 403, 404, 409, 422),
+)
 async def update_category(
     category_id: uuid.UUID,
     payload: UpdateCategoryRequest,
@@ -272,7 +325,13 @@ async def update_category(
     )
 
 
-@router.delete("/categories/{category_id}", response_model=CategoryResponse, status_code=200)
+@router.delete(
+    "/categories/{category_id}",
+    response_model=CategoryResponse,
+    status_code=200,
+    summary="Soft-delete a service category (admin)",
+    responses=error_responses(401, 403, 404),
+)
 async def delete_category(
     category_id: uuid.UUID,
     current_admin: Annotated[TokenPayload, RequireAdmin],
@@ -288,7 +347,13 @@ async def delete_category(
 # ─── Bookings Overview ────────────────────────────────────────────────────────
 
 
-@router.get("/bookings", response_model=PaginatedAdminBookingsResponse, status_code=200)
+@router.get(
+    "/bookings",
+    response_model=PaginatedAdminBookingsResponse,
+    status_code=200,
+    summary="List all platform bookings with filters (admin)",
+    responses=error_responses(401, 403, 422),
+)
 async def list_bookings(
     _current_admin: Annotated[TokenPayload, RequireAdmin],
     service: Annotated[AdminService, Depends(_get_service)],
@@ -319,7 +384,13 @@ async def list_bookings(
     )
 
 
-@router.get("/bookings/stats", response_model=BookingStatsResponse, status_code=200)
+@router.get(
+    "/bookings/stats",
+    response_model=BookingStatsResponse,
+    status_code=200,
+    summary="Get booking volume and status breakdown stats (admin)",
+    responses=error_responses(401, 403),
+)
 async def get_booking_stats(
     _current_admin: Annotated[TokenPayload, RequireAdmin],
     service: Annotated[AdminService, Depends(_get_service)],
