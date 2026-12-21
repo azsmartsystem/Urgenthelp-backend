@@ -38,6 +38,29 @@ def _validate_future_scheduled_at(v: datetime) -> datetime:
     return normalized
 
 
+class EstimateBookingPriceRequest(AppBaseModel):
+    """Payload to preview recommended pricing and ±30% offer bounds before booking."""
+
+    model_config = ConfigDict(
+        from_attributes=True,
+        strict=True,
+        populate_by_name=True,
+        extra="forbid",
+    )
+
+    category_id: Annotated[uuid.UUID, Strict(False)]
+    urgency: BookingUrgency = "standard"
+    duration_hours: float = Field(default=1.0, gt=0.0, le=24.0)
+    scheduled_at: Annotated[datetime | None, Strict(False)] = None
+
+    @field_validator("scheduled_at")
+    @classmethod
+    def validate_scheduled_at(cls, v: datetime | None) -> datetime | None:
+        if v is None:
+            return None
+        return _validate_future_scheduled_at(v)
+
+
 class CreateBookingRequest(AppBaseModel):
     """Payload to create a new service booking."""
 
@@ -228,6 +251,14 @@ class CreateBookingResponse(BookingResponse):
     """Booking creation response including structured price recommendation."""
 
     price_range: PriceRangeSchema
+
+
+class EstimateBookingPriceResponse(AppBaseModel):
+    """Estimated fair price range and allowed ±30% customer offer bounds."""
+
+    price_range: PriceRangeSchema
+    offer_min: float
+    offer_max: float
 
 
 class MatchCandidateSchema(AppBaseModel):

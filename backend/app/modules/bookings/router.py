@@ -18,6 +18,8 @@ from app.modules.bookings.schemas import (
     CounterOfferRequest,
     CreateBookingRequest,
     CreateBookingResponse,
+    EstimateBookingPriceRequest,
+    EstimateBookingPriceResponse,
     MatchBookingResponse,
     PaginatedBookingsResponse,
     RescheduleBookingRequest,
@@ -64,6 +66,25 @@ def _parse_user_id(current_user: TokenPayload) -> uuid.UUID:
         return uuid.UUID(current_user.sub)
     except ValueError as exc:
         raise InvalidTokenError(detail="Token subject is not a valid UUID.") from exc
+
+
+@router.post(
+    "/estimate",
+    response_model=EstimateBookingPriceResponse,
+    status_code=200,
+    summary="Estimate fair price and ±30% offer bounds before booking",
+    responses=error_responses(400, 401, 403, 404, 422),
+)
+async def estimate_booking_price(
+    payload: EstimateBookingPriceRequest,
+    current_user: Annotated[TokenPayload, Depends(get_current_user)],
+    service: Annotated[BookingService, Depends(_get_service)],
+) -> EstimateBookingPriceResponse:
+    """Preview AI price recommendation and ±30% offer bounds without creating a booking."""
+    return await service.estimate_booking_price(
+        customer_id=_parse_user_id(current_user),
+        payload=payload,
+    )
 
 
 @router.post(

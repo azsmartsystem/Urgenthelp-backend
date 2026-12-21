@@ -1722,3 +1722,40 @@ def test_haggling_router_endpoints_dispatch_to_service() -> None:
         )
     finally:
         app.dependency_overrides.clear()
+
+
+@pytest.mark.asyncio
+async def test_estimate_booking_price_returns_bounds_without_persisting() -> None:
+    from app.modules.bookings.schemas import EstimateBookingPriceRequest
+
+    customer = _make_user(role="customer")
+    cat = _make_category(base_price_ngn=10000.0)
+
+    db = AsyncMock()
+    db.add = MagicMock()
+    db.execute = AsyncMock(side_effect=[_scalar_result(customer), _scalar_result(cat)])
+
+    svc = BookingService(db=db, push_provider=MockPushProvider())
+    result = await svc.estimate_booking_price(
+        customer_id=customer.id,
+        payload=EstimateBookingPriceRequest(
+            category_id=cat.id,
+            urgency="standard",
+            duration_hours=2.0,
+        ),
+    )
+
+    assert result.price_range.recommended > 0
+    assert result.offer_min == round(result.price_range.recommended * 0.70, 2)
+    assert result.offer_max == round(result.price_range.recommended * 1.30, 2)
+    db.add.assert_not_called()
+    db.commit.assert_not_awaited()
+
+    db_missing = AsyncMock()
+    db_missing.execute = AsyncMock(side_effect=[_scalar_result(customer), _scalar_result(None)])
+    missing_svc = BookingService(db=db_missing, push_provider=MockPushProvider())
+    with pytest.raises(CategoryNotFoundError):
+        await missing_svc.estimate_booking_price(
+            customer_id=customer.id,
+            payload=EstimateBookingPriceRequest(category_id=uuid.uuid4()),
+        )

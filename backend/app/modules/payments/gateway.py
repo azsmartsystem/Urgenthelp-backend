@@ -4,7 +4,7 @@ import hashlib
 import hmac
 import time
 from dataclasses import dataclass
-from typing import Protocol, TypedDict, TypeGuard
+from typing import NotRequired, Protocol, TypedDict, TypeGuard
 from urllib.parse import quote
 
 import httpx
@@ -197,8 +197,8 @@ class PaystackWebhookEvent(TypedDict):
 
 class PaystackApiEnvelope(TypedDict):
     status: bool
-    message: str
-    data: object
+    message: NotRequired[str]
+    data: NotRequired[object]
 
 
 def is_paystack_webhook_event(raw: object) -> TypeGuard[PaystackWebhookEvent]:
@@ -213,7 +213,7 @@ def is_paystack_webhook_event(raw: object) -> TypeGuard[PaystackWebhookEvent]:
 def _is_paystack_api_envelope(raw: object) -> TypeGuard[PaystackApiEnvelope]:
     if not isinstance(raw, dict):
         return False
-    return isinstance(raw.get("status"), bool) and "data" in raw
+    return isinstance(raw.get("status"), bool)
 
 
 class PaymentGateway(Protocol):
@@ -354,6 +354,12 @@ class PaystackGateway:
             )
             raise ExternalServiceError(
                 detail=str(raw.get("message") or "Payment gateway rejected the request."),
+                context={"path": path, "status_code": resp.status_code},
+            )
+
+        if "data" not in raw:
+            raise ExternalServiceError(
+                detail="Unexpected response format from payment gateway.",
                 context={"path": path, "status_code": resp.status_code},
             )
 

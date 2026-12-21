@@ -34,6 +34,8 @@ from app.modules.bookings.schemas import (
     CounterOfferRequest,
     CreateBookingRequest,
     CreateBookingResponse,
+    EstimateBookingPriceRequest,
+    EstimateBookingPriceResponse,
     MatchBookingResponse,
     MatchCandidateSchema,
     MatchingMode,
@@ -537,7 +539,48 @@ class BookingService:
                 },
             )
 
-    # ─── Create ───────────────────────────────────────────────────────────────
+    # ─── Estimate & Create ────────────────────────────────────────────────────
+
+    async def estimate_booking_price(
+        self,
+        customer_id: uuid.UUID,
+        payload: EstimateBookingPriceRequest,
+    ) -> EstimateBookingPriceResponse:
+        """Estimate fair pricing and ±30% offer bounds without persisting a booking."""
+        await self._get_active_user(customer_id, required_role="customer")
+
+        cat_result = await self._db.execute(
+            select(ServiceCategory).where(
+                ServiceCategory.id == payload.category_id,
+                ServiceCategory.is_active.is_(True),
+            )
+        )
+        category = cat_result.scalar_one_or_none()
+        if category is None:
+            raise CategoryNotFoundError(context={"category_id": str(payload.category_id)})
+
+        price = recommend_price(
+            PricingRequest(
+                category=category.slug,
+                distance_km=0.0,
+                urgency=payload.urgency,
+                requested_at=payload.scheduled_at or datetime.now(UTC),
+                duration_hours=payload.duration_hours,
+                base_price_override=category.base_price_ngn,
+            )
+        )
+
+        return EstimateBookingPriceResponse(
+            price_range=PriceRangeSchema(
+                minimum=price.minimum,
+                recommended=price.recommended,
+                maximum=price.maximum,
+                currency=price.currency,
+                confidence=price.confidence,
+            ),
+            offer_min=round(price.recommended * 0.70, 2),
+            offer_max=round(price.recommended * 1.30, 2),
+        )
 
     async def create_booking(
         self,

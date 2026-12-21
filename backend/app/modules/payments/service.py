@@ -56,6 +56,8 @@ logger = structlog.get_logger(__name__)
 
 _PAYABLE_BOOKING_STATUSES: frozenset[str] = frozenset({"accepted", "en_route", "in_progress"})
 _BANKS_CACHE_KEY = "paystack:banks:ngn"
+_VERIFY_THROTTLE_PREFIX = "paystack:verify:throttle:"
+_VERIFY_THROTTLE_SECONDS = 10
 _WEBHOOK_PING_EVENTS: frozenset[str] = frozenset({"ping", "webhook.ping", "webhook.test"})
 
 
@@ -687,6 +689,20 @@ class PaymentService:
             return
         if payment.authorization_url and "/mock/" in payment.authorization_url:
             return
+
+        if self._redis is not None:
+            throttle_key = f"{_VERIFY_THROTTLE_PREFIX}{payment.reference}"
+            try:
+                acquired = await self._redis.set(
+                    throttle_key,
+                    "1",
+                    nx=True,
+                    ex=_VERIFY_THROTTLE_SECONDS,
+                )
+                if not acquired:
+                    return
+            except Exception as exc:
+                logger.warning("paystack_verify_throttle_failed", error=str(exc))
 
         try:
             verified = await self._gateway.verify_transaction(payment.reference)

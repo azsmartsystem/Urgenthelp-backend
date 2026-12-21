@@ -763,3 +763,57 @@ async def test_get_booking_payment_summary_reconciles_pending_via_verify() -> No
     res_under = await svc_under.get_booking_payment_summary(booking.id, customer.id)
     assert res_under.payment.status == "pending"
     db_under.commit.assert_not_awaited()
+
+    # Rapid second verify within 10s window is skipped by Redis NX throttle
+    throttle_redis = AsyncMock()
+    throttle_redis.set = AsyncMock(side_effect=[True, None])
+    gw_throttle = MockPaymentGateway()
+    gw_throttle_spy = AsyncMock(wraps=gw_throttle.verify_transaction)
+    gw_throttle.verify_transaction = gw_throttle_spy  # type: ignore[method-assign]  # spy on mock
+
+    db_throttle = AsyncMock()
+    db_throttle.execute = AsyncMock(
+        side_effect=[
+            _scalar_result(customer),
+            _scalar_result(booking),
+            _scalar_result(underpaid_payment),
+            _scalar_result(None),
+            _scalar_result(customer),
+            _scalar_result(booking),
+            _scalar_result(underpaid_payment),
+            _scalar_result(None),
+        ]
+    )
+    svc_throttle = PaymentService(
+        db=db_throttle,
+        gateway=gw_throttle,
+        paystack_secret_key="rk_test_123",
+        redis=throttle_redis,
+    )
+    await svc_throttle.get_booking_payment_summary(booking.id, customer.id)
+    await svc_throttle.get_booking_payment_summary(booking.id, customer.id)
+    assert gw_throttle_spy.await_count == 1
+
+
+@pytest.mark.asyncio
+async def test_paystack_gateway_surfaces_error_message_without_data_key() -> None:
+    def _handler(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            400,
+            json={
+                "status": False,
+                "message": "You cannot initiate third party payouts as a starter business",
+            },
+        )
+
+    transport = httpx.MockTransport(_handler)
+    async with httpx.AsyncClient(transport=transport) as client:
+        gw = PaystackGateway(secret_key="rk_test_123", client=client)
+        with pytest.raises(ExternalServiceError) as exc_info:
+            await gw.initiate_transfer(
+                amount_kobo=100_000,
+                recipient_code="RCP_123",
+                reference="UHP-test-1",
+                reason="Test payout",
+            )
+    assert "starter business" in exc_info.value.detail
