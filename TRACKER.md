@@ -24,7 +24,7 @@
 
 ### M3: Polish, Identity Verification & Deployment
 
-**Status:** ⏳ NOT STARTED
+**Status:** 🔄 IN PROGRESS *(Week 9 Location/Escrow/Helper Dashboard/Disputes/Sweeps complete)*
 **Deadline:** December 31, 2026 (4 weeks)
 **Deliverable:** UAT-ready platform deployed to production with monitoring.
 
@@ -450,40 +450,42 @@
 
 ### Week 9: Dec 3–9 — Location Tracking + Helper App APIs
 
-**Focus:** GPS status updates, helper-side endpoints
+**Focus:** GPS status updates, helper-side endpoints, two-step escrow confirmation, disputes & lightweight DB sweeps *(see `design_decisions/PAY-002-two-step-escrow-confirmation-price-locked-rematch-and-db-sweeps.md`)*
 
 #### 🎯 Tasks 008
 
-- [ ] **Status-Based Location Tracking** *(MVP: no live GPS streaming)*
-  - [ ] `POST /api/v1/bookings/{id}/location` — helper posts lat/lon at key status changes
-  - [ ] Store on booking record: `helper_lat`, `helper_lon`, `last_location_update`
-  - [ ] Customer polls `GET /api/v1/bookings/{id}` for location — no WebSocket needed for MVP
+- [x] **Location Tracking & Lifecycle Timestamps** *(Done — Dec 22)*
+  - [x] Kept existing live WebSocket GPS + OSRM routing in `app/modules/tracking/` as single source of truth
+  - [x] Added optional `{ latitude, longitude }` body on `POST /api/v1/bookings/{id}/en-route` (seeding Redis tracking state) and `POST /api/v1/bookings/{id}/start`
+  - [x] Added lifecycle timestamps (`accepted_at`, `en_route_at`, `started_at`, `helper_completed_at`, `auto_confirmed`, nudge timestamps) via Alembic migration `20261222_c9e1f6a8b052`
   - **Est. Time:** 3h | **Blocker?** ❌ None
 
-- [ ] **Helper Dashboard APIs**
-  - [ ] `GET /api/v1/helpers/me/earnings` — earnings summary (today, this week, this month)
-  - [ ] `GET /api/v1/helpers/me/stats` — jobs completed, avg rating, trust score
-  - [ ] `PUT /api/v1/helpers/me/availability` — set online/offline toggle
+- [x] **Helper Dashboard APIs & UI Wiring** *(Done — Dec 22)*
+  - [x] `GET /api/v1/helpers/me/earnings` — WAT (`Africa/Lagos`) `today`, `this_week`, `this_month`, `all_time` + locked `awaiting_confirmation` escrow balance (wired in `HelperHome.tsx` & `HelperEarnings.tsx`)
+  - [x] `GET /api/v1/helpers/me/stats` — `avg_rating`, `reviews_count`, `completed_jobs_count`, `trust_score`, honest `on_time_rate` (`null` until timestamped jobs exist; wired in `HelperProfilePage.tsx`)
+  - [x] `PUT /api/v1/helpers/me/availability` — dedicated online/offline toggle (wired in `HelperHome.tsx`, fixed `/helper/payout` link)
   - **Est. Time:** 4h | **Blocker?** ❌ None
 
-- [ ] **Dispute Flow**
-  - [ ] `POST /api/v1/bookings/{id}/dispute` — raise dispute on completed/in-progress
-  - [ ] Transition: `in_progress → disputed`
-  - [ ] Admin can resolve: `disputed → completed` or `disputed → cancelled`
+- [x] **Dispute Flow & Admin Resolution Queue** *(Done — Dec 22)*
+  - [x] Dedicated `booking_disputes` table (`status`: `open | resolved_completed | resolved_cancelled`, `reason`, `details`, `evidence_photo_keys`, `resolution_notes`)
+  - [x] `POST /api/v1/bookings/{id}/dispute`, `POST /api/v1/bookings/{id}/dispute/evidence` (up to 4 images via `StorageBackend`), and `GET /api/v1/bookings/{id}/dispute` (valid from `in_progress` or `awaiting_confirmation`)
+  - [x] `GET /api/v1/admin/disputes` + `POST /api/v1/admin/disputes/{id}/resolve` (`release_to_helper` → `completed` + 90% payout; `refund_customer` → `cancelled` + Paystack refund)
+  - [x] Wired `ReportProblem.tsx` + new Admin Console `Disputes` screen
   - **Est. Time:** 3h | **Blocker?** ❌ None
 
-- [ ] **Booking Lifecycle Safeguards (No-Show & Stale Jobs)**
-  - [ ] Customer-side completion fallback & confirmation/dispute window (e.g. 24h auto-settle before payout release)
-  - [ ] Penalty-free customer cancel & immediate re-match when helper stays `accepted` past `scheduled_at + 30 min` without marking `en_route`
-  - [ ] Celery beat periodic nudge for stale `accepted` (`scheduled_at + 20 min`) and `in_progress` (`duration_hours + 2h`) bookings (push/SMS reminder + ops flag)
+- [x] **Two-Step Escrow Confirmation & Booking Lifecycle Safeguards** *(Done — Dec 22)*
+  - [x] Moved hard `402 PAYMENT_REQUIRED` escrow gate to `POST /api/v1/bookings/{id}/en-route` so helpers never burn transport fare unpaid (`HelperJobWon.tsx` & `Tracking.tsx` & `ReviewAndPay.tsx` wired)
+  - [x] Replaced `/complete` with `POST /api/v1/bookings/{id}/mark-done` (`in_progress → awaiting_confirmation`, freeing helper immediately from `uq_bookings_active_helper`) + `POST /api/v1/bookings/{id}/confirm` (`awaiting_confirmation → completed` + instant 90/10 Paystack payout)
+  - [x] Penalty-free `POST /api/v1/bookings/{id}/no-show-rematch` past `+30 min` grace: marks absent helper `no_show`, carries over paid escrow at a locked price (blocks `counter_offer` with `409`), customer can still cancel for full Paystack refund
+  - [x] Lightweight idempotent DB-driven periodic sweep (`app/tasks/sweep.py`, `uv run python -m app.tasks.sweep` with `FOR UPDATE SKIP LOCKED` over Celery Beat): 12h auto-settle, 30m unpaid `accepted` expiry, `+20m` stale `accepted` nudge, `duration_hours + 2h` stale `in_progress` nudge
   - **Est. Time:** 4h | **Blocker?** ❌ None
 
 **Week 9 Goals:**
 
-- [ ] Helper can update their GPS location at status changes
-- [ ] Helper earnings dashboard working
-- [ ] Dispute flow implemented
-- [ ] Booking no-show and stale-job safeguards active
+- [x] Live WS tracking preserved with optional coords on `/en-route` & `/start`
+- [x] Helper WAT earnings, real stats, and availability toggle working end-to-end
+- [x] Dispute flow + Admin Disputes resolution queue implemented
+- [x] Two-step escrow confirmation, 12h auto-settle, price-locked no-show rematch, and DB-driven periodic sweeps active
 
 ---
 
@@ -627,7 +629,7 @@
 | W6 | 12h | — | ✅ Real-time WS chat, Redis Pub/Sub & presence, media, 24h grace, 7d inbox archive, admin audit | Done Dec 1 (updated Dec 17) |
 | W7 | 10h | — | ✅ FCM push, multi-device tokens, in-app inbox, live SSE, reviews & trust score | Done Dec 18 |
 | W8 | 16h | — | ✅ Full M2 E2E Postgres+Redis suite, OpenAPI `/docs` + Postman polish, wallet stub removed (fraud wiring deferred to W10) | Done Dec 20 (live smoke + demo video pending) |
-| W9 | 10h | — | ⏳ | |
+| W9 | 10h | — | ✅ Two-step escrow (`en_route` 402 gate, `mark-done`/`confirm`, 12h auto-settle), price-locked no-show rematch, `booking_disputes` + Admin queue, WAT Helper Dashboard APIs & UI, DB sweep runner | Done Dec 22 |
 | W10 | 14h | — | ⏳ | Includes Fraud Engine (`run_fraud_check()`) moved from W8 |
 | W11 | 14h | — | ⏳ | |
 | W12–13 | 19h | — | ⏳ | |

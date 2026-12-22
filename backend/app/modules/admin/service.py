@@ -9,8 +9,11 @@ from typing import Literal, cast
 
 import structlog
 from app.core.exceptions import (
+    BookingStateError,
     CategoryAlreadyExistsError,
     CategoryNotFoundError,
+    DisputeAlreadyResolvedError,
+    DisputeNotFoundError,
     EmailNotVerifiedError,
     ForbiddenError,
     UserNotFoundError,
@@ -20,6 +23,7 @@ from app.core.exceptions import (
 from app.core.storage import StorageBackend
 from app.modules.admin.schemas import (
     AdminBookingItem,
+    AdminDisputeItem,
     AdminHelperProfileSummary,
     AdminUserActionResponse,
     AdminUserDetailResponse,
@@ -29,20 +33,24 @@ from app.modules.admin.schemas import (
     BookingStatsResponse,
     CreateCategoryRequest,
     PaginatedAdminBookingsResponse,
+    PaginatedAdminDisputesResponse,
     PaginatedAdminUsersResponse,
     PaginatedAdminVerificationsResponse,
+    ResolveDisputeRequest,
     UpdateCategoryRequest,
     UserRole,
     WeeklyComparisonStats,
 )
-from app.modules.bookings.model import Booking, BookingOffer
-from app.modules.bookings.schemas import BookingOfferSummary, BookingStatus
+from app.modules.bookings.model import Booking, BookingDispute, BookingOffer
+from app.modules.bookings.schemas import BookingOfferSummary, BookingStatus, DisputeStatus
 from app.modules.bookings.service import ensure_utc
 from app.modules.categories.model import ServiceCategory
 from app.modules.categories.schemas import CategoryResponse
 from app.modules.helpers.model import HelperProfile
 from app.modules.notifications.schemas import NotificationContent
 from app.modules.notifications.service import NotificationService
+from app.modules.payments.model import Payment
+from app.modules.payments.service import PaymentService
 from app.modules.users.model import IdentityVerification, User
 from app.modules.users.schemas import AddressType, IdentityDocumentType, VerificationStatus
 from sqlalchemy import ColumnElement, case, func, or_, select
@@ -58,6 +66,7 @@ _ALL_BOOKING_STATUSES: tuple[BookingStatus, ...] = (
     "accepted",
     "en_route",
     "in_progress",
+    "awaiting_confirmation",
     "completed",
     "cancelled",
     "disputed",
@@ -78,11 +87,13 @@ class AdminService:
         notification_service: NotificationService,
         *,
         presigned_url_expire_seconds: int = 900,
+        payment_service: PaymentService | None = None,
     ) -> None:
         self._db = db
         self._storage = storage_backend
         self._notifications = notification_service
         self._presigned_url_expire_seconds = presigned_url_expire_seconds
+        self._payment_service = payment_service
 
     # ─── Helpers ──────────────────────────────────────────────────────────────
 
@@ -158,9 +169,16 @@ class AdminService:
             min_price=booking.min_price,
             recommended_price=booking.recommended_price,
             max_price=booking.max_price,
+            customer_offer_price=booking.customer_offer_price,
             agreed_price=booking.agreed_price,
             cancellation_reason=booking.cancellation_reason,
             cancelled_by=booking.cancelled_by,
+            accepted_at=booking.accepted_at,
+            en_route_at=booking.en_route_at,
+            started_at=booking.started_at,
+            helper_completed_at=booking.helper_completed_at,
+            completed_at=booking.completed_at,
+            auto_confirmed=bool(booking.auto_confirmed),
             offers=[BookingOfferSummary.model_validate(o) for o in booking.offers],
             created_at=booking.created_at,
             updated_at=booking.updated_at,
@@ -782,6 +800,218 @@ class AdminService:
             ),
             as_of=now,
         )
+
+    # ─── Dispute Resolution Queue ─────────────────────────────────────────────
+
+    async def _to_admin_dispute_item(self, dispute: BookingDispute) -> AdminDisputeItem:
+        booking = dispute.booking
+        evidence_urls: list[str] = []
+        for key in dispute.evidence_photo_keys:
+            try:
+                evidence_urls.append(
+                    await self._storage.get_presigned_url(
+                        key,
+                        expires_in=self._presigned_url_expire_seconds,
+                    )
+                )
+            except Exception as exc:
+                logger.warning(
+                    "admin_dispute_evidence_presign_failed",
+                    dispute_id=str(dispute.id),
+                    key=key,
+                    error=str(exc),
+                )
+        return AdminDisputeItem(
+            id=dispute.id,
+            booking_id=dispute.booking_id,
+            booking_status=cast(BookingStatus, booking.status),
+            category_name=booking.category.name if booking.category is not None else None,
+            agreed_price=booking.agreed_price,
+            customer_id=booking.customer_id,
+            customer_name=booking.customer.full_name if booking.customer is not None else None,
+            helper_id=booking.helper_id,
+            helper_name=booking.helper.full_name if booking.helper is not None else None,
+            opened_by=dispute.opened_by,
+            opener_name=dispute.opener.full_name if dispute.opener is not None else None,
+            reason=dispute.reason,
+            details=dispute.details,
+            evidence_photo_urls=evidence_urls,
+            status=cast(DisputeStatus, dispute.status),
+            resolved_by=dispute.resolved_by,
+            resolution_notes=dispute.resolution_notes,
+            resolved_at=dispute.resolved_at,
+            created_at=dispute.created_at,
+            updated_at=dispute.updated_at,
+        )
+
+    async def list_disputes(
+        self,
+        *,
+        status: DisputeStatus | None = "open",
+        page: int = 1,
+        page_size: int = 20,
+    ) -> PaginatedAdminDisputesResponse:
+        """List booking disputes ordered oldest-first for open queue or newest-first overall."""
+        filters: list[ColumnElement[bool]] = []
+        if status is not None:
+            filters.append(BookingDispute.status == status)
+
+        total_res = await self._db.execute(select(func.count(BookingDispute.id)).where(*filters))
+        total = int(total_res.scalar_one())
+
+        offset = (page - 1) * page_size
+        order_col = (
+            BookingDispute.created_at.asc()
+            if status == "open"
+            else BookingDispute.created_at.desc()
+        )
+        rows_res = await self._db.execute(
+            select(BookingDispute)
+            .options(
+                selectinload(BookingDispute.opener),
+                selectinload(BookingDispute.booking).selectinload(Booking.category),
+                selectinload(BookingDispute.booking).selectinload(Booking.customer),
+                selectinload(BookingDispute.booking).selectinload(Booking.helper),
+            )
+            .where(*filters)
+            .order_by(order_col, BookingDispute.id.asc())
+            .offset(offset)
+            .limit(page_size)
+        )
+        disputes = list(rows_res.scalars().all())
+        items = [await self._to_admin_dispute_item(d) for d in disputes]
+        return PaginatedAdminDisputesResponse(
+            items=items,
+            total=total,
+            page=page,
+            page_size=page_size,
+        )
+
+    async def resolve_dispute(
+        self,
+        *,
+        admin_id: uuid.UUID,
+        dispute_id: uuid.UUID,
+        payload: ResolveDisputeRequest,
+    ) -> AdminDisputeItem:
+        """Resolve an open dispute by releasing payout to helper or refunding customer."""
+        dispute_res = await self._db.execute(
+            select(BookingDispute)
+            .options(
+                selectinload(BookingDispute.opener),
+                selectinload(BookingDispute.booking).selectinload(Booking.category),
+                selectinload(BookingDispute.booking).selectinload(Booking.customer),
+                selectinload(BookingDispute.booking).selectinload(Booking.helper),
+            )
+            .where(BookingDispute.id == dispute_id)
+            .with_for_update()
+        )
+        dispute = dispute_res.scalar_one_or_none()
+        if dispute is None:
+            raise DisputeNotFoundError(context={"dispute_id": str(dispute_id)})
+        if dispute.status != "open":
+            raise DisputeAlreadyResolvedError(
+                context={"dispute_id": str(dispute_id), "status": dispute.status}
+            )
+
+        booking_res = await self._db.execute(
+            select(Booking)
+            .options(
+                selectinload(Booking.category),
+                selectinload(Booking.customer),
+                selectinload(Booking.helper),
+            )
+            .where(Booking.id == dispute.booking_id)
+            .with_for_update()
+        )
+        booking = booking_res.scalar_one_or_none()
+        if booking is None or booking.status != "disputed":
+            raise BookingStateError(
+                detail="Only bookings in 'disputed' status can be resolved.",
+                context={
+                    "dispute_id": str(dispute_id),
+                    "booking_status": booking.status if booking is not None else "missing",
+                },
+            )
+
+        now = datetime.now(UTC)
+        dispute.resolved_by = admin_id
+        dispute.resolution_notes = payload.resolution_notes
+        dispute.resolved_at = now
+
+        if payload.outcome == "release_to_helper":
+            booking.status = "completed"
+            booking.completed_at = now
+            booking.auto_confirmed = False
+            dispute.status = "resolved_completed"
+            if booking.helper_id is not None:
+                profile_res = await self._db.execute(
+                    select(HelperProfile).where(HelperProfile.user_id == booking.helper_id)
+                )
+                profile = profile_res.scalar_one_or_none()
+                if profile is not None:
+                    profile.completed_jobs_count += 1
+        else:
+            booking.status = "cancelled"
+            booking.cancellation_reason = f"Dispute resolved: {payload.resolution_notes}"
+            booking.cancelled_by = admin_id
+            dispute.status = "resolved_cancelled"
+
+        await self._db.commit()
+
+        if self._payment_service is not None:
+            if payload.outcome == "release_to_helper":
+                paid_res = await self._db.execute(
+                    select(Payment.id).where(
+                        Payment.booking_id == booking.id, Payment.status == "paid"
+                    )
+                )
+                if paid_res.scalar_one_or_none() is not None:
+                    await self._payment_service.trigger_booking_payout(booking)
+            else:
+                await self._payment_service.refund_booking_payment_if_paid(booking.id)
+
+        await self._db.refresh(dispute)
+        await self._db.refresh(booking)
+
+        outcome_summary = (
+            "Payment has been released to the helper and the booking is marked complete."
+            if payload.outcome == "release_to_helper"
+            else "The booking was cancelled and a refund has been initiated to the customer."
+        )
+        for recipient_id in (booking.customer_id, booking.helper_id):
+            if recipient_id is None:
+                continue
+            try:
+                await self._notifications.notify_user(
+                    user_id=recipient_id,
+                    event_type="dispute.resolved",
+                    title="Dispute Resolved",
+                    body=f"{outcome_summary} Notes: {payload.resolution_notes}",
+                    data={
+                        "event": "dispute.resolved",
+                        "booking_id": str(booking.id),
+                        "dispute_id": str(dispute.id),
+                        "outcome": payload.outcome,
+                    },
+                    commit=True,
+                )
+            except Exception as exc:
+                logger.warning(
+                    "admin_dispute_resolved_notification_failed",
+                    dispute_id=str(dispute.id),
+                    recipient_id=str(recipient_id),
+                    error=str(exc),
+                )
+
+        logger.info(
+            "admin_dispute_resolved",
+            admin_id=str(admin_id),
+            dispute_id=str(dispute.id),
+            booking_id=str(booking.id),
+            outcome=payload.outcome,
+        )
+        return await self._to_admin_dispute_item(dispute)
 
 
 LiteralUrgency = Literal["standard", "urgent"]

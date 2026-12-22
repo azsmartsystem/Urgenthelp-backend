@@ -13,13 +13,23 @@ BookingStatus = Literal[
     "accepted",
     "en_route",
     "in_progress",
+    "awaiting_confirmation",
     "completed",
     "cancelled",
     "disputed",
 ]
 BookingUrgency = Literal["standard", "urgent"]
 MatchingMode = Literal["auto", "manual"]
-OfferStatus = Literal["pending", "countered", "accepted", "declined", "superseded", "expired"]
+OfferStatus = Literal[
+    "pending",
+    "countered",
+    "accepted",
+    "declined",
+    "superseded",
+    "expired",
+    "no_show",
+]
+DisputeStatus = Literal["open", "resolved_completed", "resolved_cancelled"]
 PriceConfidence = Literal["high", "medium", "low"]
 BookingSortBy = Literal["scheduled_at", "created_at"]
 SortOrder = Literal["asc", "desc"]
@@ -195,6 +205,82 @@ class CounterOfferRequest(AppBaseModel):
     proposed_price: float = Field(gt=0.0, examples=[12500.0])
 
 
+class BookingLocationUpdateRequest(AppBaseModel):
+    """Optional GPS coordinates attached when transitioning to en_route or in_progress."""
+
+    model_config = ConfigDict(
+        from_attributes=True,
+        strict=True,
+        populate_by_name=True,
+        extra="forbid",
+        json_schema_extra={"examples": [{"latitude": 6.4474, "longitude": 3.4723}]},
+    )
+
+    latitude: float = Field(ge=-90.0, le=90.0)
+    longitude: float = Field(ge=-180.0, le=180.0)
+
+    @model_validator(mode="after")
+    def validate_coordinates(self) -> Self:
+        if self.latitude == 0.0 and self.longitude == 0.0:
+            raise ValueError("Coordinates (0.0, 0.0) are not allowed.")
+        return self
+
+
+class OpenDisputeRequest(AppBaseModel):
+    """Payload to open a formal dispute on an in-progress or awaiting-confirmation booking."""
+
+    model_config = ConfigDict(
+        from_attributes=True,
+        strict=True,
+        populate_by_name=True,
+        extra="forbid",
+        json_schema_extra={
+            "examples": [
+                {
+                    "reason": "Poor quality of work",
+                    "details": "The kitchen sink pipe is still leaking after the repair.",
+                }
+            ]
+        },
+    )
+
+    reason: str = Field(min_length=3, max_length=100)
+    details: str = Field(min_length=5, max_length=2000)
+
+    @field_validator("reason")
+    @classmethod
+    def normalize_reason(cls, v: str) -> str:
+        stripped = v.strip()
+        if len(stripped) < 3:
+            raise ValueError("reason must be at least 3 non-whitespace characters.")
+        return stripped
+
+    @field_validator("details")
+    @classmethod
+    def normalize_details(cls, v: str) -> str:
+        stripped = v.strip()
+        if len(stripped) < 5:
+            raise ValueError("details must be at least 5 non-whitespace characters.")
+        return stripped
+
+
+class BookingDisputeResponse(AppBaseModel):
+    """Formal dispute record attached to a booking."""
+
+    id: uuid.UUID
+    booking_id: uuid.UUID
+    opened_by: uuid.UUID
+    reason: str
+    details: str
+    evidence_photo_urls: list[str] = Field(default_factory=list)
+    status: DisputeStatus
+    resolved_by: uuid.UUID | None = None
+    resolution_notes: str | None = None
+    resolved_at: datetime | None = None
+    created_at: datetime
+    updated_at: datetime
+
+
 class PriceRangeSchema(AppBaseModel):
     """Recommended price range returned by the pricing engine."""
 
@@ -242,6 +328,12 @@ class BookingResponse(AppBaseModel):
     agreed_price: float | None = None
     cancellation_reason: str | None = None
     cancelled_by: uuid.UUID | None = None
+    accepted_at: datetime | None = None
+    en_route_at: datetime | None = None
+    started_at: datetime | None = None
+    helper_completed_at: datetime | None = None
+    completed_at: datetime | None = None
+    auto_confirmed: bool = False
     offers: list[BookingOfferSummary] = Field(default_factory=list)
     created_at: datetime
     updated_at: datetime

@@ -599,3 +599,149 @@ def test_become_helper_router_endpoint() -> None:
         assert resp.json()["user_id"] == str(customer.id)
     finally:
         app.dependency_overrides.clear()
+
+
+# ─── Week 9: Helper Dashboard APIs (Availability, WAT Earnings, Stats) ───────
+
+
+@pytest.mark.asyncio
+async def test_set_availability_and_wat_earnings_and_stats() -> None:
+    from app.modules.payments.model import Payout
+
+    helper = _make_user(role="helper")
+    profile = _make_profile(helper, is_available=False)
+    profile.avg_rating = 4.8
+    profile.completed_jobs_count = 6
+
+    # 1. Dedicated availability toggle
+    db_avail = AsyncMock()
+    db_avail.execute = AsyncMock(side_effect=[_scalar_result(helper), _scalar_result(profile)])
+    avail = await HelperService(db=db_avail).set_availability(helper.id, is_available=True)
+    assert avail.is_available is True
+    assert profile.is_available is True
+
+    # 2. WAT earnings breakdown (Mon 2026-12-21 23:30 UTC == Tue 2026-12-22 00:30 WAT!)
+    now_utc = datetime(2026, 12, 22, 10, 0, tzinfo=UTC)  # Tue 11:00 WAT
+    p_today = Payout(
+        id=uuid.uuid4(),
+        payment_id=uuid.uuid4(),
+        booking_id=uuid.uuid4(),
+        helper_id=helper.id,
+        recipient_code="RCP_1",
+        amount_kobo=900_000,
+        transfer_reference="UHP-1",
+        status="success",
+        settled_at=datetime(2026, 12, 21, 23, 30, tzinfo=UTC),  # Tue 00:30 WAT -> TODAY!
+        created_at=datetime(2026, 12, 21, 23, 25, tzinfo=UTC),
+    )
+    p_this_week = Payout(
+        id=uuid.uuid4(),
+        payment_id=uuid.uuid4(),
+        booking_id=uuid.uuid4(),
+        helper_id=helper.id,
+        recipient_code="RCP_1",
+        amount_kobo=450_000,
+        transfer_reference="UHP-2",
+        status="processing",
+        settled_at=None,
+        created_at=datetime(2026, 12, 21, 10, 0, tzinfo=UTC),  # Mon 11:00 WAT -> THIS WEEK!
+    )
+    p_this_month = Payout(
+        id=uuid.uuid4(),
+        payment_id=uuid.uuid4(),
+        booking_id=uuid.uuid4(),
+        helper_id=helper.id,
+        recipient_code="RCP_1",
+        amount_kobo=500_000,
+        transfer_reference="UHP-3",
+        status="success",
+        settled_at=datetime(2026, 12, 5, 12, 0, tzinfo=UTC),
+        created_at=datetime(2026, 12, 5, 11, 55, tzinfo=UTC),
+    )
+    p_older = Payout(
+        id=uuid.uuid4(),
+        payment_id=uuid.uuid4(),
+        booking_id=uuid.uuid4(),
+        helper_id=helper.id,
+        recipient_code="RCP_1",
+        amount_kobo=300_000,
+        transfer_reference="UHP-4",
+        status="success",
+        settled_at=datetime(2026, 11, 10, 12, 0, tzinfo=UTC),
+        created_at=datetime(2026, 11, 10, 11, 55, tzinfo=UTC),
+    )
+
+    escrow_res = MagicMock()
+    escrow_res.one.return_value = (1_350_000, 2)
+
+    db_earn = AsyncMock()
+    db_earn.execute = AsyncMock(
+        side_effect=[
+            _scalar_result(helper),
+            _scalar_result(profile),
+            _scalars_all_result([p_today, p_this_week, p_this_month, p_older]),
+            escrow_res,
+        ]
+    )
+    earnings = await HelperService(db=db_earn).get_my_earnings(helper.id, now_utc=now_utc)
+    assert earnings.timezone == "Africa/Lagos"
+    assert earnings.today.settled_kobo == 900_000
+    assert earnings.today.pending_kobo == 0
+    assert earnings.this_week.settled_kobo == 900_000
+    assert earnings.this_week.pending_kobo == 450_000
+    assert earnings.this_month.settled_kobo == 1_400_000
+    assert earnings.all_time.settled_kobo == 1_700_000
+    assert earnings.awaiting_confirmation_kobo == 1_350_000
+    assert earnings.awaiting_confirmation_ngn == 13500.0
+    assert earnings.awaiting_confirmation_count == 2
+
+    # 3. Stats: cold-start returns on_time_rate=None; tracked jobs compute percentage
+    reviews_res = MagicMock()
+    reviews_res.scalar_one.return_value = 4
+    db_stats_new = AsyncMock()
+    db_stats_new.execute = AsyncMock(
+        side_effect=[
+            _scalar_result(helper),
+            _scalar_result(profile),
+            reviews_res,
+            _rows_all_result([]),
+        ]
+    )
+    stats_new = await HelperService(db=db_stats_new).get_my_stats(helper.id)
+    assert stats_new.on_time_rate is None
+    assert stats_new.on_time_jobs_sample == 0
+    assert stats_new.reviews_count == 4
+
+    base_t = datetime(2026, 12, 22, 9, 0, tzinfo=UTC)
+    db_stats = AsyncMock()
+    db_stats.execute = AsyncMock(
+        side_effect=[
+            _scalar_result(helper),
+            _scalar_result(profile),
+            reviews_res,
+            _rows_all_result(
+                [
+                    # On time (+10m <= 15m grace)
+                    (
+                        base_t,
+                        base_t - timedelta(hours=1),
+                        base_t - timedelta(hours=2),
+                        base_t + timedelta(minutes=10),
+                        base_t - timedelta(minutes=30),
+                    ),
+                    # Late (+25m > 15m grace)
+                    (
+                        base_t,
+                        base_t - timedelta(hours=1),
+                        base_t - timedelta(hours=2),
+                        base_t + timedelta(minutes=25),
+                        base_t - timedelta(minutes=30),
+                    ),
+                ]
+            ),
+        ]
+    )
+    stats = await HelperService(db=db_stats).get_my_stats(helper.id)
+    assert stats.on_time_rate == 50.0
+    assert stats.on_time_jobs_sample == 2
+    assert stats.completed_jobs_count == 6

@@ -275,6 +275,44 @@ class PriceOutOfRangeError(UrgentHelpError):
     status_code: int = status.HTTP_422_UNPROCESSABLE_CONTENT
 
 
+@dataclass
+class BookingPriceLockedError(UrgentHelpError):
+    code: str = "BOOKING_PRICE_LOCKED"
+    detail: str = "Price cannot be negotiated because this booking has already been paid in escrow."
+    status_code: int = status.HTTP_409_CONFLICT
+
+
+@dataclass
+class NoShowGraceNotElapsedError(UrgentHelpError):
+    code: str = "BOOKING_NO_SHOW_GRACE_ACTIVE"
+    detail: str = "Helper still has time to head over before a no-show rematch is available."
+    status_code: int = status.HTTP_409_CONFLICT
+
+
+# ─── Disputes ─────────────────────────────────────────────────────────────────
+
+
+@dataclass
+class DisputeNotFoundError(UrgentHelpError):
+    code: str = "DISPUTE_NOT_FOUND"
+    detail: str = "Dispute not found."
+    status_code: int = status.HTTP_404_NOT_FOUND
+
+
+@dataclass
+class DisputeAlreadyExistsError(UrgentHelpError):
+    code: str = "DISPUTE_ALREADY_EXISTS"
+    detail: str = "A dispute has already been opened for this booking."
+    status_code: int = status.HTTP_409_CONFLICT
+
+
+@dataclass
+class DisputeAlreadyResolvedError(UrgentHelpError):
+    code: str = "DISPUTE_ALREADY_RESOLVED"
+    detail: str = "This dispute has already been resolved."
+    status_code: int = status.HTTP_409_CONFLICT
+
+
 # ─── Payments ─────────────────────────────────────────────────────────────────
 
 
@@ -295,7 +333,7 @@ class PaymentNotFoundError(UrgentHelpError):
 @dataclass
 class PaymentRequiredError(UrgentHelpError):
     code: str = "PAYMENT_REQUIRED"
-    detail: str = "Booking payment must be completed before marking the job complete."
+    detail: str = "Booking payment must be secured in escrow before proceeding."
     status_code: int = status.HTTP_402_PAYMENT_REQUIRED
 
 

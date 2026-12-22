@@ -555,7 +555,7 @@ def test_registry_constants_and_helpers() -> None:
     )
 
     assert VALID_CHANNELS == ("push", "email", "sms")
-    assert len(EVENT_REGISTRY) == 17
+    assert len(EVENT_REGISTRY) == 26
     assert len(DEFAULT_PREFERENCES) == len(VALID_CHANNELS) * len(EVENT_REGISTRY)
 
     for (channel, event_type), default_enabled in DEFAULT_PREFERENCES.items():

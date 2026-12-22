@@ -126,6 +126,12 @@ class Settings(BaseSettings):
     MAX_HELPER_MATCH_RADIUS_KM: float = Field(default=20.0, ge=1.0)
     DEFAULT_MATCH_RADIUS_KM: float = Field(default=5.0, ge=1.0)
     BOOKING_CONFLICT_BUFFER_MINUTES: int = Field(default=30, ge=0)
+    BOOKING_AUTO_SETTLE_HOURS: int = Field(default=12, ge=1, le=168)
+    BOOKING_UNPAID_EXPIRY_MINUTES: int = Field(default=30, ge=1, le=1440)
+    BOOKING_NO_SHOW_GRACE_MINUTES: int = Field(default=30, ge=1, le=240)
+    BOOKING_STALE_ACCEPTED_NUDGE_MINUTES: int = Field(default=20, ge=1, le=240)
+    BOOKING_STALE_IN_PROGRESS_EXTRA_HOURS: float = Field(default=2.0, gt=0.0, le=24.0)
+    BOOKING_ON_TIME_GRACE_MINUTES: int = Field(default=15, ge=0, le=120)
     REVIEW_WINDOW_DAYS: int = Field(default=14, ge=1, le=365)
 
     @field_validator("DEV_STATIC_OTP", mode="before")

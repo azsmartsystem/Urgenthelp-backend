@@ -84,7 +84,14 @@ def _make_booking(
         customer_offer_price=None,
         cancellation_reason=None,
         cancelled_by=None,
+        accepted_at=None,
+        en_route_at=None,
+        started_at=None,
+        helper_completed_at=None,
         completed_at=None,
+        auto_confirmed=False,
+        stale_accepted_nudge_sent_at=None,
+        stale_in_progress_nudge_sent_at=None,
         created_at=now,
         updated_at=now,
         offers=[],
@@ -531,6 +538,15 @@ async def test_booking_service_start_booking_invokes_tracking_hook_and_isolates_
 
     # Hook failure must NOT roll back or fail start_booking
     class _FailingHook:
+        async def on_booking_entered_en_route(
+            self,
+            _booking_id: uuid.UUID,
+            *,
+            latitude: float,
+            longitude: float,
+        ) -> None:
+            raise RuntimeError("Redis connection lost")
+
         async def on_booking_left_en_route(
             self,
             _booking_id: uuid.UUID,

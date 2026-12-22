@@ -242,7 +242,9 @@ async def test_auto_match_full_lifecycle_and_helper_queue(
     assert late_accept.status_code == 409
     assert late_accept.json()["code"] == "BOOKING_ALREADY_ACCEPTED"
 
-    # 4. en-route -> cannot cancel from en_route -> start -> complete
+    # 4. Fund escrow -> en-route -> cannot cancel from en_route -> start -> mark-done -> confirm
+    await _pay_booking_via_webhook(client, customer_headers, booking_id)
+
     en_route_res = await client.post(f"/api/v1/bookings/{booking_id}/en-route", headers=h1_headers)
     assert en_route_res.status_code == 200
     assert en_route_res.json()["status"] == "en_route"
@@ -257,11 +259,17 @@ async def test_auto_match_full_lifecycle_and_helper_queue(
     assert start_res.status_code == 200
     assert start_res.json()["status"] == "in_progress"
 
-    await _pay_booking_via_webhook(client, customer_headers, booking_id)
+    mark_done_res = await client.post(
+        f"/api/v1/bookings/{booking_id}/mark-done", headers=h1_headers
+    )
+    assert mark_done_res.status_code == 200
+    assert mark_done_res.json()["status"] == "awaiting_confirmation"
 
-    complete_res = await client.post(f"/api/v1/bookings/{booking_id}/complete", headers=h1_headers)
-    assert complete_res.status_code == 200
-    assert complete_res.json()["status"] == "completed"
+    confirm_res = await client.post(
+        f"/api/v1/bookings/{booking_id}/confirm", headers=customer_headers
+    )
+    assert confirm_res.status_code == 200
+    assert confirm_res.json()["status"] == "completed"
 
     # 5. Helper completed_jobs_count incremented & customer history lists booking
     hp_after = await client.get("/api/v1/helpers/me", headers=h1_headers)
@@ -473,7 +481,8 @@ async def test_partial_unique_index_blocks_double_booking_and_unblocks_after_com
     assert conflict.status_code == 409
     assert conflict.json()["code"] == "HELPER_BUSY"
 
-    # Transition Booking A to en_route -> PostgreSQL partial unique index blocks concurrent en_route
+    # Fund escrow on Booking A, then transition to en_route -> PG partial unique index enforces lock
+    await _pay_booking_via_webhook(client, cust_headers, str(b_a["id"]))
     assert (
         await client.post(f"/api/v1/bookings/{b_a['id']}/en-route", headers=helper_headers)
     ).status_code == 200
@@ -496,19 +505,25 @@ async def test_partial_unique_index_blocks_double_booking_and_unblocks_after_com
             )
             await db_session.flush()
 
-    # Complete Booking A -> frees the partial unique index slot
+    # Start -> mark-done (awaiting_confirmation) IMMEDIATELY frees helper for Booking B!
     assert (
         await client.post(f"/api/v1/bookings/{b_a['id']}/start", headers=helper_headers)
     ).status_code == 200
-    await _pay_booking_via_webhook(client, cust_headers, str(b_a["id"]))
-    assert (
-        await client.post(f"/api/v1/bookings/{b_a['id']}/complete", headers=helper_headers)
-    ).status_code == 200
+    mark_done_a = await client.post(
+        f"/api/v1/bookings/{b_a['id']}/mark-done", headers=helper_headers
+    )
+    assert mark_done_a.status_code == 200
+    assert mark_done_a.json()["status"] == "awaiting_confirmation"
 
-    # Now accepting Booking B succeeds!
+    # Now accepting Booking B succeeds even while Booking A awaits customer confirmation!
     accept_b = await client.post(f"/api/v1/bookings/{b_b['id']}/accept", headers=helper_headers)
     assert accept_b.status_code == 200
     assert accept_b.json()["status"] == "accepted"
+
+    # Customer confirms Booking A -> completed
+    confirm_a = await client.post(f"/api/v1/bookings/{b_a['id']}/confirm", headers=cust_headers)
+    assert confirm_a.status_code == 200
+    assert confirm_a.json()["status"] == "completed"
 
 
 @pytest.mark.asyncio

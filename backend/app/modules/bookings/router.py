@@ -2,15 +2,19 @@
 
 import uuid
 from datetime import datetime
-from typing import Annotated
+from functools import lru_cache
+from typing import Annotated, Literal
 
 import redis.asyncio as aioredis
 from app.core.config import Settings, get_settings
 from app.core.exceptions import InvalidTokenError
 from app.core.security import TokenPayload, get_current_user
+from app.core.storage import StorageBackend, get_storage_backend
 from app.db.redis import get_redis
 from app.db.session import get_db
 from app.modules.bookings.schemas import (
+    BookingDisputeResponse,
+    BookingLocationUpdateRequest,
     BookingResponse,
     BookingSortBy,
     BookingStatus,
@@ -21,6 +25,7 @@ from app.modules.bookings.schemas import (
     EstimateBookingPriceRequest,
     EstimateBookingPriceResponse,
     MatchBookingResponse,
+    OpenDisputeRequest,
     PaginatedBookingsResponse,
     RescheduleBookingRequest,
     SelectHelperRequest,
@@ -34,10 +39,51 @@ from app.modules.payments.service import PaymentService
 from app.modules.tracking.manager import TrackingManager, get_tracking_manager
 from app.modules.tracking.service import RedisTrackingLifecycleHook
 from app.schemas.errors import error_responses
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, Depends, File, HTTPException, Query, UploadFile
+from pydantic import AnyHttpUrl
 from sqlalchemy.ext.asyncio import AsyncSession
 
 router = APIRouter()
+
+
+@lru_cache
+def _cached_storage_backend(
+    provider: Literal["s3", "local", "memory"],
+    local_dir: str,
+    bucket: str | None,
+    region: str,
+    access_key: str | None,
+    secret_key: str | None,
+    endpoint_url: str | None,
+) -> StorageBackend:
+    return get_storage_backend(
+        Settings.model_construct(
+            STORAGE_PROVIDER=provider,
+            LOCAL_STORAGE_DIR=local_dir,
+            AWS_S3_BUCKET=bucket,
+            AWS_S3_REGION=region,
+            AWS_ACCESS_KEY_ID=access_key,
+            AWS_SECRET_ACCESS_KEY=secret_key,
+            AWS_S3_ENDPOINT_URL=AnyHttpUrl(endpoint_url) if endpoint_url is not None else None,
+        )
+    )
+
+
+def _get_storage_backend(
+    settings: Annotated[Settings, Depends(get_settings)],
+) -> StorageBackend:
+    endpoint_url = (
+        str(settings.AWS_S3_ENDPOINT_URL) if settings.AWS_S3_ENDPOINT_URL is not None else None
+    )
+    return _cached_storage_backend(
+        settings.STORAGE_PROVIDER,
+        settings.LOCAL_STORAGE_DIR,
+        settings.AWS_S3_BUCKET,
+        settings.AWS_S3_REGION,
+        settings.AWS_ACCESS_KEY_ID,
+        settings.AWS_SECRET_ACCESS_KEY,
+        endpoint_url,
+    )
 
 
 def _get_service(
@@ -47,6 +93,7 @@ def _get_service(
     redis_client: Annotated[aioredis.Redis, Depends(get_redis)],
     tracking_manager: Annotated[TrackingManager, Depends(get_tracking_manager)],
     notification_service: Annotated[NotificationService, Depends(get_notification_service)],
+    storage_backend: Annotated[StorageBackend, Depends(_get_storage_backend)],
 ) -> BookingService:
     return BookingService(
         db=db,
@@ -58,6 +105,9 @@ def _get_service(
             manager=tracking_manager,
         ),
         notification_service=notification_service,
+        storage_backend=storage_backend,
+        no_show_grace_minutes=settings.BOOKING_NO_SHOW_GRACE_MINUTES,
+        presigned_url_expire_seconds=settings.S3_PRESIGNED_URL_EXPIRE_SECONDS,
     )
 
 
@@ -322,18 +372,29 @@ async def decline_counter_offer(
     "/{booking_id}/en-route",
     response_model=BookingResponse,
     status_code=200,
-    summary="Mark helper en route to job location",
-    responses=error_responses(401, 403, 404, 409),
+    summary="Mark helper en route to job location (requires paid escrow)",
+    responses=error_responses(
+        401,
+        402,
+        403,
+        404,
+        409,
+        422,
+        overrides={402: "Customer payment must be secured in escrow before heading to the job."},
+    ),
 )
 async def mark_booking_en_route(
     booking_id: uuid.UUID,
     current_user: Annotated[TokenPayload, Depends(get_current_user)],
     service: Annotated[BookingService, Depends(_get_service)],
+    payload: BookingLocationUpdateRequest | None = None,
 ) -> BookingResponse:
-    """Mark booking as en_route (accepted -> en_route)."""
+    """Mark booking as en_route (accepted -> en_route), optionally seeding GPS coordinates."""
     return await service.mark_en_route(
         booking_id=booking_id,
         helper_id=_parse_user_id(current_user),
+        latitude=payload.latitude if payload is not None else None,
+        longitude=payload.longitude if payload is not None else None,
     )
 
 
@@ -342,43 +403,138 @@ async def mark_booking_en_route(
     response_model=BookingResponse,
     status_code=200,
     summary="Mark booking work in progress on arrival",
-    responses=error_responses(401, 403, 404, 409),
+    responses=error_responses(401, 403, 404, 409, 422),
 )
 async def start_booking(
     booking_id: uuid.UUID,
     current_user: Annotated[TokenPayload, Depends(get_current_user)],
     service: Annotated[BookingService, Depends(_get_service)],
+    payload: BookingLocationUpdateRequest | None = None,
 ) -> BookingResponse:
-    """Start work on arrival (en_route -> in_progress)."""
+    """Start work on arrival (en_route -> in_progress), tearing down live tracking."""
     return await service.start_booking(
+        booking_id=booking_id,
+        helper_id=_parse_user_id(current_user),
+        latitude=payload.latitude if payload is not None else None,
+        longitude=payload.longitude if payload is not None else None,
+    )
+
+
+@router.post(
+    "/{booking_id}/mark-done",
+    response_model=BookingResponse,
+    status_code=200,
+    summary="Mark job finished and request customer confirmation (helper)",
+    responses=error_responses(401, 402, 403, 404, 409, 422),
+)
+async def mark_booking_done(
+    booking_id: uuid.UUID,
+    current_user: Annotated[TokenPayload, Depends(get_current_user)],
+    service: Annotated[BookingService, Depends(_get_service)],
+) -> BookingResponse:
+    """Mark a job done (in_progress -> awaiting_confirmation), freeing the helper for new jobs."""
+    return await service.mark_done(
         booking_id=booking_id,
         helper_id=_parse_user_id(current_user),
     )
 
 
 @router.post(
-    "/{booking_id}/complete",
+    "/{booking_id}/confirm",
     response_model=BookingResponse,
     status_code=200,
-    summary="Complete booking and trigger 90/10 helper payout",
-    responses=error_responses(
-        401,
-        402,
-        403,
-        404,
-        409,
-        overrides={402: "Booking payment must be settled before marking the job complete."},
-    ),
+    summary="Confirm job completion and release 90/10 helper payout (customer)",
+    responses=error_responses(401, 402, 403, 404, 409, 422),
 )
-async def complete_booking(
+async def confirm_booking_completion(
     booking_id: uuid.UUID,
     current_user: Annotated[TokenPayload, Depends(get_current_user)],
     service: Annotated[BookingService, Depends(_get_service)],
 ) -> BookingResponse:
-    """Complete a booking (in_progress -> completed)."""
-    return await service.complete_booking(
+    """Customer confirms completion (awaiting_confirmation -> completed) and releases payout."""
+    return await service.confirm_completion(
         booking_id=booking_id,
-        helper_id=_parse_user_id(current_user),
+        customer_id=_parse_user_id(current_user),
+    )
+
+
+@router.post(
+    "/{booking_id}/no-show-rematch",
+    response_model=BookingResponse,
+    status_code=200,
+    summary="Penalty-free customer rematch after helper no-show (carries over escrow)",
+    responses=error_responses(401, 403, 404, 409, 422),
+)
+async def no_show_rematch_booking(
+    booking_id: uuid.UUID,
+    current_user: Annotated[TokenPayload, Depends(get_current_user)],
+    service: Annotated[BookingService, Depends(_get_service)],
+) -> BookingResponse:
+    """Remove a no-show helper and reopen the booking for rematching with escrow intact."""
+    return await service.no_show_rematch(
+        booking_id=booking_id,
+        customer_id=_parse_user_id(current_user),
+    )
+
+
+@router.post(
+    "/{booking_id}/dispute",
+    response_model=BookingDisputeResponse,
+    status_code=201,
+    summary="Open a dispute on an in-progress or awaiting-confirmation booking",
+    responses=error_responses(401, 403, 404, 409, 422),
+)
+async def open_booking_dispute(
+    booking_id: uuid.UUID,
+    payload: OpenDisputeRequest,
+    current_user: Annotated[TokenPayload, Depends(get_current_user)],
+    service: Annotated[BookingService, Depends(_get_service)],
+) -> BookingDisputeResponse:
+    """Freeze escrow and open a dispute for admin resolution."""
+    return await service.open_dispute(
+        booking_id=booking_id,
+        actor_id=_parse_user_id(current_user),
+        payload=payload,
+    )
+
+
+@router.post(
+    "/{booking_id}/dispute/evidence",
+    response_model=BookingDisputeResponse,
+    status_code=200,
+    summary="Attach an evidence photo to an open booking dispute",
+    responses=error_responses(401, 403, 404, 409, 413, 415, 422, 502),
+)
+async def upload_booking_dispute_evidence(
+    booking_id: uuid.UUID,
+    current_user: Annotated[TokenPayload, Depends(get_current_user)],
+    service: Annotated[BookingService, Depends(_get_service)],
+    file: Annotated[UploadFile, File(...)],
+) -> BookingDisputeResponse:
+    """Upload a JPEG, PNG, or WebP evidence photo (max 5 MiB, up to 4 per dispute)."""
+    return await service.upload_dispute_evidence(
+        booking_id=booking_id,
+        actor_id=_parse_user_id(current_user),
+        file=file,
+    )
+
+
+@router.get(
+    "/{booking_id}/dispute",
+    response_model=BookingDisputeResponse,
+    status_code=200,
+    summary="Get booking dispute details and evidence URLs",
+    responses=error_responses(401, 403, 404),
+)
+async def get_booking_dispute(
+    booking_id: uuid.UUID,
+    current_user: Annotated[TokenPayload, Depends(get_current_user)],
+    service: Annotated[BookingService, Depends(_get_service)],
+) -> BookingDisputeResponse:
+    """Return the dispute attached to a booking for participants or admin."""
+    return await service.get_booking_dispute(
+        booking_id=booking_id,
+        actor_id=_parse_user_id(current_user),
     )
 
 

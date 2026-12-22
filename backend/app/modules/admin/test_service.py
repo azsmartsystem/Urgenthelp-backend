@@ -658,3 +658,170 @@ async def test_create_admin_user_is_idempotent() -> None:
     )
     assert skipped_flag is False
     assert user_skipped.id == existing.id
+
+
+# ─── Week 9: Admin Dispute Queue & Resolution Tests ──────────────────────────
+
+
+@pytest.mark.asyncio
+async def test_admin_list_and_resolve_disputes_release_and_refund() -> None:
+    from app.core.exceptions import DisputeAlreadyResolvedError
+    from app.modules.admin.schemas import ResolveDisputeRequest
+    from app.modules.bookings.model import BookingDispute
+
+    admin_id = uuid.uuid4()
+    customer = _make_user(role="customer", full_name="Ada Customer")
+    helper = _make_user(role="helper", full_name="Tunde Helper")
+    cat = _make_category()
+    now = datetime.now(UTC)
+
+    booking = Booking(
+        id=uuid.uuid4(),
+        customer_id=customer.id,
+        helper_id=helper.id,
+        category_id=cat.id,
+        status="disputed",
+        urgency="urgent",
+        duration_hours=2.0,
+        matching_mode="auto",
+        address="Yaba, Lagos",
+        latitude=6.5,
+        longitude=3.37,
+        agreed_price=12000.0,
+        auto_confirmed=False,
+        created_at=now,
+        updated_at=now,
+    )
+    booking.category = cat
+    booking.customer = customer
+    booking.helper = helper
+    booking.offers = []
+
+    dispute = BookingDispute(
+        id=uuid.uuid4(),
+        booking_id=booking.id,
+        opened_by=customer.id,
+        reason="Poor quality of work",
+        details="Pipe still leaking after repair.",
+        evidence_photo_keys=[],
+        status="open",
+        created_at=now,
+        updated_at=now,
+    )
+    dispute.booking = booking
+    dispute.opener = customer
+
+    # 1. List open disputes + resolve refund_customer
+    db = AsyncMock()
+    db.execute = AsyncMock(
+        side_effect=[
+            _scalar_result(1),
+            _scalars_result([dispute]),
+            _scalar_result(dispute),
+            _scalar_result(booking),
+        ]
+    )
+    payment_svc = AsyncMock()
+    svc, _, _ = _build_admin_service(db)
+    svc._payment_service = payment_svc
+    notif_mock = AsyncMock()
+    svc._notifications = notif_mock
+
+    listed = await svc.list_disputes(status="open")
+    assert listed.total == 1
+    assert listed.items[0].reason == "Poor quality of work"
+
+    resolved = await svc.resolve_dispute(
+        admin_id=admin_id,
+        dispute_id=dispute.id,
+        payload=ResolveDisputeRequest(
+            outcome="refund_customer",
+            resolution_notes="Confirmed unfinished work via photo evidence.",
+        ),
+    )
+    assert resolved.status == "resolved_cancelled"
+    assert booking.status == "cancelled"
+    payment_svc.refund_booking_payment_if_paid.assert_awaited_once_with(booking.id)
+    assert notif_mock.notify_user.await_count == 2
+
+    # 2. Already resolved dispute -> DisputeAlreadyResolvedError
+    db_again = AsyncMock()
+    db_again.execute = AsyncMock(return_value=_scalar_result(dispute))
+    svc_again, _, _ = _build_admin_service(db_again)
+    with pytest.raises(DisputeAlreadyResolvedError):
+        await svc_again.resolve_dispute(
+            admin_id=admin_id,
+            dispute_id=dispute.id,
+            payload=ResolveDisputeRequest(
+                outcome="release_to_helper",
+                resolution_notes="Trying to resolve a second time.",
+            ),
+        )
+
+    # 3. Resolve release_to_helper -> completed + payout + increments completed_jobs_count
+    booking2 = Booking(
+        id=uuid.uuid4(),
+        customer_id=customer.id,
+        helper_id=helper.id,
+        category_id=cat.id,
+        status="disputed",
+        urgency="standard",
+        duration_hours=1.0,
+        matching_mode="auto",
+        address="Ikoyi, Lagos",
+        latitude=6.45,
+        longitude=3.43,
+        agreed_price=10000.0,
+        auto_confirmed=False,
+        created_at=now,
+        updated_at=now,
+    )
+    booking2.category = cat
+    booking2.customer = customer
+    booking2.helper = helper
+    booking2.offers = []
+    dispute2 = BookingDispute(
+        id=uuid.uuid4(),
+        booking_id=booking2.id,
+        opened_by=customer.id,
+        reason="Other",
+        details="Claimed delay.",
+        evidence_photo_keys=[],
+        status="open",
+        created_at=now,
+        updated_at=now,
+    )
+    dispute2.booking = booking2
+    dispute2.opener = customer
+    profile = HelperProfile(
+        id=uuid.uuid4(),
+        user_id=helper.id,
+        completed_jobs_count=2,
+    )
+
+    db_rel = AsyncMock()
+    db_rel.execute = AsyncMock(
+        side_effect=[
+            _scalar_result(dispute2),
+            _scalar_result(booking2),
+            _scalar_result(profile),
+            _scalar_result(uuid.uuid4()),  # paid payment id
+        ]
+    )
+    payment_svc_2 = AsyncMock()
+    svc_rel, _, _ = _build_admin_service(db_rel)
+    svc_rel._payment_service = payment_svc_2
+    svc_rel._notifications = AsyncMock()
+
+    rel_res = await svc_rel.resolve_dispute(
+        admin_id=admin_id,
+        dispute_id=dispute2.id,
+        payload=ResolveDisputeRequest(
+            outcome="release_to_helper",
+            resolution_notes="Work verified complete on time.",
+        ),
+    )
+    assert rel_res.status == "resolved_completed"
+    assert booking2.status == "completed"
+    assert profile.completed_jobs_count == 3
+    payment_svc_2.trigger_booking_payout.assert_awaited_once_with(booking2)

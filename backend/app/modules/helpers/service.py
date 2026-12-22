@@ -3,6 +3,7 @@
 import uuid
 from datetime import UTC, datetime, timedelta
 from typing import cast
+from zoneinfo import ZoneInfo
 
 import structlog
 from app.core.exceptions import (
@@ -16,6 +17,7 @@ from app.modules.bookings.model import Booking
 from app.modules.bookings.service import (
     DEFAULT_CONFLICT_BUFFER_MINUTES,
     booking_time_window,
+    ensure_utc,
     windows_overlap,
 )
 from app.modules.categories.model import ServiceCategory
@@ -24,17 +26,26 @@ from app.modules.helpers.schemas import (
     AddressType,
     DayOfWeek,
     DaySchedule,
+    EarningsPeriodBreakdown,
+    HelperAvailabilityResponse,
     HelperCategorySummary,
+    HelperEarningsResponse,
     HelperProfileResponse,
+    HelperStatsResponse,
     NearbyHelperResponse,
     UpdateHelperProfileRequest,
 )
+from app.modules.payments.model import Payment, Payout
+from app.modules.reviews.model import Review
 from app.modules.users.model import User
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
 logger = structlog.get_logger(__name__)
+
+LAGOS_TZ = ZoneInfo("Africa/Lagos")
+DEFAULT_ON_TIME_GRACE_MINUTES = 15
 
 
 class HelperService:
@@ -44,9 +55,11 @@ class HelperService:
         self,
         db: AsyncSession,
         conflict_buffer_minutes: int = DEFAULT_CONFLICT_BUFFER_MINUTES,
+        on_time_grace_minutes: int = DEFAULT_ON_TIME_GRACE_MINUTES,
     ) -> None:
         self._db = db
         self._conflict_buffer_minutes = conflict_buffer_minutes
+        self._on_time_grace_minutes = on_time_grace_minutes
 
     async def _get_active_helper_user(self, user_id: uuid.UUID) -> User:
         result = await self._db.execute(select(User).where(User.id == user_id))
@@ -207,6 +220,164 @@ class HelperService:
 
         logger.info("helper_profile_updated", user_id=str(user_id), profile_id=str(profile.id))
         return self._to_profile_response(user, profile)
+
+    async def set_availability(
+        self,
+        user_id: uuid.UUID,
+        *,
+        is_available: bool,
+    ) -> HelperAvailabilityResponse:
+        """Toggle a helper's online availability status."""
+        user = await self._get_active_helper_user(user_id)
+        profile = await self._get_or_create_profile(user)
+        profile.is_available = is_available
+        await self._db.commit()
+        await self._db.refresh(profile)
+        logger.info(
+            "helper_availability_updated",
+            user_id=str(user_id),
+            is_available=profile.is_available,
+        )
+        return HelperAvailabilityResponse(is_available=profile.is_available)
+
+    @staticmethod
+    def _build_earnings_bucket(payouts: list[Payout]) -> EarningsPeriodBreakdown:
+        settled_kobo = sum(p.amount_kobo for p in payouts if p.status == "success")
+        pending_kobo = sum(p.amount_kobo for p in payouts if p.status in ("pending", "processing"))
+        return EarningsPeriodBreakdown(
+            settled_kobo=settled_kobo,
+            settled_ngn=round(settled_kobo / 100.0, 2),
+            pending_kobo=pending_kobo,
+            pending_ngn=round(pending_kobo / 100.0, 2),
+            jobs_count=len(payouts),
+        )
+
+    async def get_my_earnings(
+        self,
+        user_id: uuid.UUID,
+        *,
+        now_utc: datetime | None = None,
+    ) -> HelperEarningsResponse:
+        """Compute helper earnings across WAT (Africa/Lagos) day/week/month/all-time windows."""
+        user = await self._get_active_helper_user(user_id)
+        await self._get_or_create_profile(user)
+
+        current_utc = ensure_utc(now_utc) if now_utc is not None else datetime.now(UTC)
+        now_wat = current_utc.astimezone(LAGOS_TZ)
+        today_start_utc = now_wat.replace(hour=0, minute=0, second=0, microsecond=0).astimezone(UTC)
+        week_start_wat = now_wat.replace(hour=0, minute=0, second=0, microsecond=0) - timedelta(
+            days=now_wat.weekday()
+        )
+        week_start_utc = week_start_wat.astimezone(UTC)
+        month_start_utc = now_wat.replace(
+            day=1, hour=0, minute=0, second=0, microsecond=0
+        ).astimezone(UTC)
+
+        payout_res = await self._db.execute(
+            select(Payout).where(
+                Payout.helper_id == user_id,
+                Payout.status != "failed",
+            )
+        )
+        all_payouts = list(payout_res.scalars().all())
+
+        today_payouts: list[Payout] = []
+        week_payouts: list[Payout] = []
+        month_payouts: list[Payout] = []
+        for payout in all_payouts:
+            ts = ensure_utc(payout.settled_at or payout.created_at)
+            if ts >= today_start_utc:
+                today_payouts.append(payout)
+            if ts >= week_start_utc:
+                week_payouts.append(payout)
+            if ts >= month_start_utc:
+                month_payouts.append(payout)
+
+        escrow_res = await self._db.execute(
+            select(
+                func.coalesce(func.sum(Payment.helper_payout_kobo), 0),
+                func.count(Booking.id),
+            )
+            .join(Payment, Payment.booking_id == Booking.id)
+            .where(
+                Booking.helper_id == user_id,
+                Booking.status == "awaiting_confirmation",
+                Payment.status == "paid",
+            )
+        )
+        escrow_kobo_raw, escrow_count_raw = escrow_res.one()
+        escrow_kobo = int(escrow_kobo_raw)
+        escrow_count = int(escrow_count_raw)
+
+        return HelperEarningsResponse(
+            today=self._build_earnings_bucket(today_payouts),
+            this_week=self._build_earnings_bucket(week_payouts),
+            this_month=self._build_earnings_bucket(month_payouts),
+            all_time=self._build_earnings_bucket(all_payouts),
+            awaiting_confirmation_kobo=escrow_kobo,
+            awaiting_confirmation_ngn=round(escrow_kobo / 100.0, 2),
+            awaiting_confirmation_count=escrow_count,
+        )
+
+    async def get_my_stats(self, user_id: uuid.UUID) -> HelperStatsResponse:
+        """Return helper dashboard performance stats including honest on-time rate."""
+        user = await self._get_active_helper_user(user_id)
+        profile = await self._get_or_create_profile(user)
+
+        reviews_count_res = await self._db.execute(
+            select(func.count(Review.id)).where(Review.reviewee_id == user_id)
+        )
+        reviews_count = int(reviews_count_res.scalar_one())
+
+        tracked_res = await self._db.execute(
+            select(
+                Booking.scheduled_at,
+                Booking.accepted_at,
+                Booking.created_at,
+                Booking.en_route_at,
+                Payment.paid_at,
+            )
+            .outerjoin(
+                Payment,
+                (Payment.booking_id == Booking.id) & (Payment.status == "paid"),
+            )
+            .where(
+                Booking.helper_id == user_id,
+                Booking.en_route_at.is_not(None),
+                Booking.status.in_(
+                    ("en_route", "in_progress", "awaiting_confirmation", "completed")
+                ),
+            )
+        )
+        tracked_rows = list(tracked_res.all())
+        on_time_count = 0
+        grace = timedelta(minutes=self._on_time_grace_minutes)
+        for scheduled_at, accepted_at, created_at, en_route_at, paid_at in tracked_rows:
+            if en_route_at is None:
+                continue
+            paid_utc = ensure_utc(paid_at) if paid_at is not None else None
+            if scheduled_at is not None:
+                target_start = ensure_utc(scheduled_at)
+                if paid_utc is not None and paid_utc > target_start:
+                    target_start = paid_utc
+            else:
+                target_start = paid_utc or ensure_utc(accepted_at or created_at)
+            if ensure_utc(en_route_at) <= target_start + grace:
+                on_time_count += 1
+
+        sample_size = len(tracked_rows)
+        on_time_rate = round((on_time_count / sample_size) * 100.0, 1) if sample_size > 0 else None
+
+        return HelperStatsResponse(
+            avg_rating=round(profile.avg_rating, 2),
+            reviews_count=reviews_count,
+            completed_jobs_count=profile.completed_jobs_count,
+            trust_score=round(user.trust_score, 2),
+            on_time_rate=on_time_rate,
+            on_time_jobs_sample=sample_size,
+            is_available=profile.is_available,
+            is_id_verified=user.is_id_verified,
+        )
 
     async def get_helpers_nearby(
         self,

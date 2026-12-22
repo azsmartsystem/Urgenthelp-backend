@@ -1,7 +1,7 @@
 {
   "info": {
     "name": "UrgentHelp",
-    "description": "Backend REST, WebSocket, and Server-Sent Events (SSE) API for the **UrgentHelp** local-services marketplace.\n\n### Conventions\n- **Authentication:** Pass `Authorization: Bearer <access_token>` on protected routes. WebSockets (`/messages/ws/{booking_id}`, `/ws/tracking/{booking_id}`) and SSE (`/notifications/stream`) use single-use 30-second Redis tickets minted via their respective `POST .../ticket` endpoints.\n- **Phone Numbers:** Nigerian phone numbers (`080...`, `+234...`, `234...`) are normalized automatically to canonical `234XXXXXXXXXX`.\n- **Payments & Escrow:** Direct per-booking Paystack checkout with integer kobo precision (`amount_kobo`, `customer_fee_kobo`, `total_charged_kobo`). Booking completion is gated on `paid` status (`402 PAYMENT_REQUIRED`) and triggers 90/10 payout settlement.\n- **Errors:** All domain errors return a uniform JSON envelope: `{\"code\": \"...\", \"detail\": \"...\", \"path\": \"...\"}`.",
+    "description": "Backend REST, WebSocket, and Server-Sent Events (SSE) API for the **UrgentHelp** local-services marketplace.\n\n### Conventions\n- **Authentication:** Pass `Authorization: Bearer <access_token>` on protected routes. WebSockets (`/messages/ws/{booking_id}`, `/ws/tracking/{booking_id}`) and SSE (`/notifications/stream`) use single-use 30-second Redis tickets minted via their respective `POST .../ticket` endpoints.\n- **Phone Numbers:** Nigerian phone numbers (`080...`, `+234...`, `234...`) are normalized automatically to canonical `234XXXXXXXXXX`.\n- **Payments & Escrow:** Direct per-booking Paystack checkout with integer kobo precision (`amount_kobo`, `customer_fee_kobo`, `total_charged_kobo`). Helpers require escrow payment (`402 PAYMENT_REQUIRED`) before heading `en_route`; payout releases when the customer confirms completion (or automatically after 12h).\n- **Errors:** All domain errors return a uniform JSON envelope: `{\"code\": \"...\", \"detail\": \"...\", \"path\": \"...\"}`.",
     "schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json"
   },
   "auth": {
@@ -980,6 +980,86 @@
           "response": []
         },
         {
+          "name": "Toggle helper online/offline availability",
+          "request": {
+            "method": "PUT",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/api/v1/helpers/me/availability",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "helpers",
+                "me",
+                "availability"
+              ]
+            },
+            "description": "Set the authenticated helper's online/offline availability toggle.",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"is_available\": true\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "Get helper WAT earnings summary (today, week, month, all-time + escrow)",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{base_url}}/api/v1/helpers/me/earnings",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "helpers",
+                "me",
+                "earnings"
+              ]
+            },
+            "description": "Return WAT (Africa/Lagos) earnings buckets and locked awaiting-confirmation escrow."
+          },
+          "response": []
+        },
+        {
+          "name": "Get helper rating, completed jobs, trust score, and on-time rate",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{base_url}}/api/v1/helpers/me/stats",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "helpers",
+                "me",
+                "stats"
+              ]
+            },
+            "description": "Return authenticated helper performance metrics for dashboard and profile screens."
+          },
+          "response": []
+        },
+        {
           "name": "Get helper payout bank account summary",
           "request": {
             "method": "GET",
@@ -1210,6 +1290,41 @@
     {
       "name": "Bookings",
       "item": [
+        {
+          "name": "Estimate fair price and \u00b130% offer bounds before booking",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/api/v1/bookings/estimate",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "bookings",
+                "estimate"
+              ]
+            },
+            "description": "Preview AI price recommendation and \u00b130% offer bounds without creating a booking.",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"category_id\": \"00000000-0000-0000-0000-000000000000\",\n  \"urgency\": \"standard\",\n  \"duration_hours\": 1.0,\n  \"scheduled_at\": \"2026-12-01T10:00:00Z\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": []
+        },
         {
           "name": "List authenticated customer bookings",
           "request": {
@@ -1590,10 +1705,15 @@
           "response": []
         },
         {
-          "name": "Mark helper en route to job location",
+          "name": "Mark helper en route to job location (requires paid escrow)",
           "request": {
             "method": "POST",
-            "header": [],
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
             "url": {
               "raw": "{{base_url}}/api/v1/bookings/:booking_id/en-route",
               "host": [
@@ -1614,7 +1734,16 @@
                 }
               ]
             },
-            "description": "Mark booking as en_route (accepted -> en_route)."
+            "description": "Mark booking as en_route (accepted -> en_route), optionally seeding GPS coordinates.",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"latitude\": 6.4474,\n  \"longitude\": 3.4723\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
           },
           "response": []
         },
@@ -1622,7 +1751,12 @@
           "name": "Mark booking work in progress on arrival",
           "request": {
             "method": "POST",
-            "header": [],
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
             "url": {
               "raw": "{{base_url}}/api/v1/bookings/:booking_id/start",
               "host": [
@@ -1643,17 +1777,26 @@
                 }
               ]
             },
-            "description": "Start work on arrival (en_route -> in_progress)."
+            "description": "Start work on arrival (en_route -> in_progress), tearing down live tracking.",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"latitude\": 6.4474,\n  \"longitude\": 3.4723\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
           },
           "response": []
         },
         {
-          "name": "Complete booking and trigger 90/10 helper payout",
+          "name": "Mark job finished and request customer confirmation (helper)",
           "request": {
             "method": "POST",
             "header": [],
             "url": {
-              "raw": "{{base_url}}/api/v1/bookings/:booking_id/complete",
+              "raw": "{{base_url}}/api/v1/bookings/:booking_id/mark-done",
               "host": [
                 "{{base_url}}"
               ],
@@ -1662,7 +1805,7 @@
                 "v1",
                 "bookings",
                 ":booking_id",
-                "complete"
+                "mark-done"
               ],
               "variable": [
                 {
@@ -1672,7 +1815,177 @@
                 }
               ]
             },
-            "description": "Complete a booking (in_progress -> completed)."
+            "description": "Mark a job done (in_progress -> awaiting_confirmation), freeing the helper for new jobs."
+          },
+          "response": []
+        },
+        {
+          "name": "Confirm job completion and release 90/10 helper payout (customer)",
+          "request": {
+            "method": "POST",
+            "header": [],
+            "url": {
+              "raw": "{{base_url}}/api/v1/bookings/:booking_id/confirm",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "bookings",
+                ":booking_id",
+                "confirm"
+              ],
+              "variable": [
+                {
+                  "key": "booking_id",
+                  "value": "00000000-0000-0000-0000-000000000000",
+                  "description": ""
+                }
+              ]
+            },
+            "description": "Customer confirms completion (awaiting_confirmation -> completed) and releases payout."
+          },
+          "response": []
+        },
+        {
+          "name": "Penalty-free customer rematch after helper no-show (carries over escrow)",
+          "request": {
+            "method": "POST",
+            "header": [],
+            "url": {
+              "raw": "{{base_url}}/api/v1/bookings/:booking_id/no-show-rematch",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "bookings",
+                ":booking_id",
+                "no-show-rematch"
+              ],
+              "variable": [
+                {
+                  "key": "booking_id",
+                  "value": "00000000-0000-0000-0000-000000000000",
+                  "description": ""
+                }
+              ]
+            },
+            "description": "Remove a no-show helper and reopen the booking for rematching with escrow intact."
+          },
+          "response": []
+        },
+        {
+          "name": "Get booking dispute details and evidence URLs",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{base_url}}/api/v1/bookings/:booking_id/dispute",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "bookings",
+                ":booking_id",
+                "dispute"
+              ],
+              "variable": [
+                {
+                  "key": "booking_id",
+                  "value": "00000000-0000-0000-0000-000000000000",
+                  "description": ""
+                }
+              ]
+            },
+            "description": "Return the dispute attached to a booking for participants or admin."
+          },
+          "response": []
+        },
+        {
+          "name": "Open a dispute on an in-progress or awaiting-confirmation booking",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/api/v1/bookings/:booking_id/dispute",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "bookings",
+                ":booking_id",
+                "dispute"
+              ],
+              "variable": [
+                {
+                  "key": "booking_id",
+                  "value": "00000000-0000-0000-0000-000000000000",
+                  "description": ""
+                }
+              ]
+            },
+            "description": "Freeze escrow and open a dispute for admin resolution.",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"details\": \"The kitchen sink pipe is still leaking after the repair.\",\n  \"reason\": \"Poor quality of work\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "Attach an evidence photo to an open booking dispute",
+          "request": {
+            "method": "POST",
+            "header": [],
+            "url": {
+              "raw": "{{base_url}}/api/v1/bookings/:booking_id/dispute/evidence",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "bookings",
+                ":booking_id",
+                "dispute",
+                "evidence"
+              ],
+              "variable": [
+                {
+                  "key": "booking_id",
+                  "value": "00000000-0000-0000-0000-000000000000",
+                  "description": ""
+                }
+              ]
+            },
+            "description": "Upload a JPEG, PNG, or WebP evidence photo (max 5 MiB, up to 4 per dispute).",
+            "body": {
+              "mode": "formdata",
+              "formdata": [
+                {
+                  "key": "file",
+                  "type": "file",
+                  "src": []
+                }
+              ]
+            }
           },
           "response": []
         },
@@ -2941,6 +3254,97 @@
               ]
             },
             "description": "Return booking counts by status and rolling 7-day volume comparison."
+          },
+          "response": []
+        },
+        {
+          "name": "List booking disputes queue (admin)",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{base_url}}/api/v1/admin/disputes",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "admin",
+                "disputes"
+              ],
+              "query": [
+                {
+                  "key": "status",
+                  "value": "open",
+                  "disabled": true,
+                  "description": ""
+                },
+                {
+                  "key": "include_all",
+                  "value": "False",
+                  "disabled": true,
+                  "description": ""
+                },
+                {
+                  "key": "page",
+                  "value": "1",
+                  "disabled": true,
+                  "description": ""
+                },
+                {
+                  "key": "page_size",
+                  "value": "20",
+                  "disabled": true,
+                  "description": ""
+                }
+              ]
+            },
+            "description": "List booking disputes (defaults to open queue with presigned evidence URLs)."
+          },
+          "response": []
+        },
+        {
+          "name": "Resolve an open booking dispute (release payout or refund customer)",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/api/v1/admin/disputes/:dispute_id/resolve",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "admin",
+                "disputes",
+                ":dispute_id",
+                "resolve"
+              ],
+              "variable": [
+                {
+                  "key": "dispute_id",
+                  "value": "00000000-0000-0000-0000-000000000000",
+                  "description": ""
+                }
+              ]
+            },
+            "description": "Resolve an open dispute, transitioning the booking and triggering payout or refund.",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"outcome\": \"refund_customer\",\n  \"resolution_notes\": \"Verified photo evidence showing incomplete pipe repair.\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
           },
           "response": []
         }

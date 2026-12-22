@@ -596,14 +596,7 @@ async def test_completed_24h_grace_window_and_cancelled_booking_lock(
         helper_email="helper.grace@example.com",
     )
 
-    # Progress booking -> en_route -> in_progress -> paid -> completed
-    assert (
-        await client.post(f"/api/v1/bookings/{booking_id}/en-route", headers=helper_headers)
-    ).status_code == 200
-    assert (
-        await client.post(f"/api/v1/bookings/{booking_id}/start", headers=helper_headers)
-    ).status_code == 200
-
+    # Fund escrow first -> en_route -> in_progress -> mark-done -> confirm
     booking_uuid = uuid.UUID(booking_id)
     booking_row = (await db.execute(select(Booking).where(Booking.id == booking_uuid))).scalar_one()
     db.add(
@@ -624,10 +617,26 @@ async def test_completed_24h_grace_window_and_cancelled_booking_lock(
     )
     await db.commit()
 
-    complete_res = await client.post(
-        f"/api/v1/bookings/{booking_id}/complete", headers=helper_headers
+    assert (
+        await client.post(f"/api/v1/bookings/{booking_id}/en-route", headers=helper_headers)
+    ).status_code == 200
+    assert (
+        await client.post(f"/api/v1/bookings/{booking_id}/start", headers=helper_headers)
+    ).status_code == 200
+    assert (
+        await client.post(f"/api/v1/bookings/{booking_id}/mark-done", headers=helper_headers)
+    ).status_code == 200
+
+    # Chat stays writable during awaiting_confirmation window
+    ok_awaiting = await client.post(
+        f"/api/v1/messages/{booking_id}",
+        headers=cust_headers,
+        json={"content": "Looks great, confirming now!"},
     )
-    assert complete_res.status_code == 200
+    assert ok_awaiting.status_code == 201
+
+    confirm_res = await client.post(f"/api/v1/bookings/{booking_id}/confirm", headers=cust_headers)
+    assert confirm_res.status_code == 200
 
     await db.refresh(booking_row)
     assert booking_row.completed_at is not None
@@ -661,7 +670,7 @@ async def test_completed_24h_grace_window_and_cancelled_booking_lock(
     hist_25h = await client.get(f"/api/v1/messages/{booking_id}", headers=cust_headers)
     assert hist_25h.status_code == 200
     assert hist_25h.json()["is_writable"] is False
-    assert hist_25h.json()["total"] == 1
+    assert hist_25h.json()["total"] == 2
 
     # Separate cancelled booking -> immediately read-only
     _, cust2_headers, _, _, cancel_booking_id = await _setup_accepted_booking(
@@ -734,7 +743,7 @@ async def test_completed_24h_grace_window_and_cancelled_booking_lock(
     hist_archived = await client.get(f"/api/v1/messages/{booking_id}", headers=cust_headers)
     assert hist_archived.status_code == 200
     assert hist_archived.json()["is_writable"] is False
-    assert hist_archived.json()["total"] == 1
+    assert hist_archived.json()["total"] == 2
 
     # Same for cancelled booking > 7 days ago
     cancel_row = (

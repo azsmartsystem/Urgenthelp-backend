@@ -116,8 +116,11 @@ class PaymentService:
                 await self._notification_service.notify_user(
                     user_id=booking.helper_id,
                     event_type="payment.received",
-                    title="Booking Paid",
-                    body=f"Customer payment of NGN {amount_ngn:,.2f} is confirmed in escrow.",
+                    title="Escrow Funded — Ready to Go!",
+                    body=(
+                        f"Customer payment of NGN {amount_ngn:,.2f} is secured in escrow. "
+                        "You can head over to the job now."
+                    ),
                     data=payload_data,
                     commit=True,
                 )

@@ -226,15 +226,7 @@ async def test_admin_rbac_and_user_suspension_drain_lifecycle(
     b2_after = await client.get(f"/api/v1/bookings/{b2_id}", headers=customer_headers)
     assert b2_after.json()["status"] == "requested"
 
-    # Suspended helper can drain accepted b1 through en-route -> start -> complete
-    assert (
-        await client.post(f"/api/v1/bookings/{b1_id}/en-route", headers=helper_headers)
-    ).status_code == 200
-    assert (
-        await client.post(f"/api/v1/bookings/{b1_id}/start", headers=helper_headers)
-    ).status_code == 200
-
-    # Customer pays for b1 via Paystack checkout + webhook while in_progress
+    # Customer pays for b1 into escrow before helper heads over
     init_pay = await client.post(
         "/api/v1/payments/initiate",
         headers=customer_headers,
@@ -265,9 +257,21 @@ async def test_admin_rbac_and_user_suspension_drain_lifecycle(
         )
     ).status_code == 200
 
-    complete_res = await client.post(f"/api/v1/bookings/{b1_id}/complete", headers=helper_headers)
-    assert complete_res.status_code == 200
-    assert complete_res.json()["status"] == "completed"
+    # Suspended helper can drain accepted b1 through en-route -> start -> mark-done -> confirm
+    assert (
+        await client.post(f"/api/v1/bookings/{b1_id}/en-route", headers=helper_headers)
+    ).status_code == 200
+    assert (
+        await client.post(f"/api/v1/bookings/{b1_id}/start", headers=helper_headers)
+    ).status_code == 200
+
+    mark_done_res = await client.post(f"/api/v1/bookings/{b1_id}/mark-done", headers=helper_headers)
+    assert mark_done_res.status_code == 200
+    assert mark_done_res.json()["status"] == "awaiting_confirmation"
+
+    confirm_res = await client.post(f"/api/v1/bookings/{b1_id}/confirm", headers=customer_headers)
+    assert confirm_res.status_code == 200
+    assert confirm_res.json()["status"] == "completed"
 
     # Reactivate helper -> eligible for matching again
     activate_res = await client.post(

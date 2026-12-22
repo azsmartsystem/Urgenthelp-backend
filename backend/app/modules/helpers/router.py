@@ -16,8 +16,12 @@ from app.modules.bookings.schemas import (
 )
 from app.modules.bookings.service import BookingService, ensure_utc
 from app.modules.helpers.schemas import (
+    HelperAvailabilityResponse,
+    HelperEarningsResponse,
     HelperProfileResponse,
+    HelperStatsResponse,
     NearbyHelperResponse,
+    UpdateAvailabilityRequest,
     UpdateHelperProfileRequest,
 )
 from app.modules.helpers.service import HelperService
@@ -42,6 +46,7 @@ def _get_service(
     return HelperService(
         db=db,
         conflict_buffer_minutes=settings.BOOKING_CONFLICT_BUFFER_MINUTES,
+        on_time_grace_minutes=settings.BOOKING_ON_TIME_GRACE_MINUTES,
     )
 
 
@@ -124,6 +129,55 @@ async def update_my_helper_profile(
         user_id=_parse_user_id(current_user),
         payload=payload,
     )
+
+
+@router.put(
+    "/me/availability",
+    response_model=HelperAvailabilityResponse,
+    status_code=200,
+    summary="Toggle helper online/offline availability",
+    responses=error_responses(401, 403, 404, 422),
+)
+async def update_my_availability(
+    payload: UpdateAvailabilityRequest,
+    current_user: Annotated[TokenPayload, Depends(get_current_user)],
+    service: Annotated[HelperService, Depends(_get_service)],
+) -> HelperAvailabilityResponse:
+    """Set the authenticated helper's online/offline availability toggle."""
+    return await service.set_availability(
+        user_id=_parse_user_id(current_user),
+        is_available=payload.is_available,
+    )
+
+
+@router.get(
+    "/me/earnings",
+    response_model=HelperEarningsResponse,
+    status_code=200,
+    summary="Get helper WAT earnings summary (today, week, month, all-time + escrow)",
+    responses=error_responses(401, 403, 404),
+)
+async def get_my_earnings(
+    current_user: Annotated[TokenPayload, Depends(get_current_user)],
+    service: Annotated[HelperService, Depends(_get_service)],
+) -> HelperEarningsResponse:
+    """Return WAT (Africa/Lagos) earnings buckets and locked awaiting-confirmation escrow."""
+    return await service.get_my_earnings(user_id=_parse_user_id(current_user))
+
+
+@router.get(
+    "/me/stats",
+    response_model=HelperStatsResponse,
+    status_code=200,
+    summary="Get helper rating, completed jobs, trust score, and on-time rate",
+    responses=error_responses(401, 403, 404),
+)
+async def get_my_stats(
+    current_user: Annotated[TokenPayload, Depends(get_current_user)],
+    service: Annotated[HelperService, Depends(_get_service)],
+) -> HelperStatsResponse:
+    """Return authenticated helper performance metrics for dashboard and profile screens."""
+    return await service.get_my_stats(user_id=_parse_user_id(current_user))
 
 
 @router.get(

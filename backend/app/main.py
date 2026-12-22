@@ -65,8 +65,9 @@ OPENAPI_TAGS: list[dict[str, str]] = [
         "name": "Bookings",
         "description": (
             "Full booking lifecycle: create with AI price recommendation, auto/manual AI matching, "
-            "InDrive 1-round ±30% counter-offer negotiation, accept/decline, en-route, start, "
-            "escrow-gated completion, reschedule, and cancellation."
+            "InDrive 1-round ±30% counter-offer negotiation, accept/decline, escrow-gated en-route "
+            "and start, two-step completion (helper mark-done -> customer confirm or 12h "
+            "auto-settle), price-locked no-show rematch, disputes, reschedule, and cancellation."
         ),
     },
     {
@@ -112,7 +113,7 @@ OPENAPI_TAGS: list[dict[str, str]] = [
         "name": "Admin",
         "description": (
             "Admin-only dashboard APIs for user suspension/activation, KYC verification review, "
-            "service category CRUD, and booking overview/stats."
+            "service category CRUD, dispute resolution, and booking overview/stats."
         ),
     },
     {
@@ -132,9 +133,9 @@ API_DESCRIPTION = (
     "- **Phone Numbers:** Nigerian phone numbers (`080...`, `+234...`, `234...`) are "
     "normalized automatically to canonical `234XXXXXXXXXX`.\n"
     "- **Payments & Escrow:** Direct per-booking Paystack checkout with integer kobo "
-    "precision (`amount_kobo`, `customer_fee_kobo`, `total_charged_kobo`). Booking "
-    "completion is gated on `paid` status (`402 PAYMENT_REQUIRED`) and triggers 90/10 "
-    "payout settlement.\n"
+    "precision (`amount_kobo`, `customer_fee_kobo`, `total_charged_kobo`). Helpers require "
+    "escrow payment (`402 PAYMENT_REQUIRED`) before heading `en_route`; payout releases when "
+    "the customer confirms completion (or automatically after 12h).\n"
     '- **Errors:** All domain errors return a uniform JSON envelope: `{"code": "...", '
     '"detail": "...", "path": "..."}`.'
 )

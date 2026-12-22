@@ -6,7 +6,7 @@ from datetime import datetime
 from typing import Annotated, Literal, Self
 
 from app.core.validators import NigerianPhone
-from app.modules.bookings.schemas import BookingResponse, BookingStatus
+from app.modules.bookings.schemas import BookingResponse, BookingStatus, DisputeStatus
 from app.modules.categories.schemas import CategoryResponse
 from app.modules.users.schemas import AddressType, IdentityDocumentType, VerificationStatus
 from app.schemas.base import AppBaseModel
@@ -285,3 +285,70 @@ class BookingStatsResponse(AppBaseModel):
     counts_by_status: dict[BookingStatus, int]
     weekly_comparison: WeeklyComparisonStats
     as_of: datetime
+
+
+DisputeResolutionOutcome = Literal["release_to_helper", "refund_customer"]
+
+
+class ResolveDisputeRequest(AppBaseModel):
+    """Admin payload to resolve an open booking dispute."""
+
+    model_config = ConfigDict(
+        from_attributes=True,
+        strict=True,
+        populate_by_name=True,
+        extra="forbid",
+        json_schema_extra={
+            "examples": [
+                {
+                    "outcome": "refund_customer",
+                    "resolution_notes": "Verified photo evidence showing incomplete pipe repair.",
+                }
+            ]
+        },
+    )
+
+    outcome: DisputeResolutionOutcome
+    resolution_notes: str = Field(min_length=5, max_length=1000)
+
+    @field_validator("resolution_notes")
+    @classmethod
+    def normalize_notes(cls, v: str) -> str:
+        stripped = v.strip()
+        if len(stripped) < 5:
+            raise ValueError("resolution_notes must be at least 5 non-whitespace characters.")
+        return stripped
+
+
+class AdminDisputeItem(AppBaseModel):
+    """Dispute queue item enriched with booking, participant, and presigned evidence URLs."""
+
+    id: uuid.UUID
+    booking_id: uuid.UUID
+    booking_status: BookingStatus
+    category_name: str | None = None
+    agreed_price: float | None = None
+    customer_id: uuid.UUID
+    customer_name: str | None = None
+    helper_id: uuid.UUID | None = None
+    helper_name: str | None = None
+    opened_by: uuid.UUID
+    opener_name: str | None = None
+    reason: str
+    details: str
+    evidence_photo_urls: list[str] = Field(default_factory=list)
+    status: DisputeStatus
+    resolved_by: uuid.UUID | None = None
+    resolution_notes: str | None = None
+    resolved_at: datetime | None = None
+    created_at: datetime
+    updated_at: datetime
+
+
+class PaginatedAdminDisputesResponse(AppBaseModel):
+    """Paginated list of booking disputes for admin resolution."""
+
+    items: list[AdminDisputeItem]
+    total: int
+    page: int
+    page_size: int

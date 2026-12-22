@@ -451,22 +451,15 @@ async def test_m2_full_marketplace_lifecycle_end_to_end(
     assert conv["unread_count"] == 0
     assert conv["counterparty"]["call_enabled"] is False
 
-    # 8. Helper transitions en_route -> start -> 402 escrow gate blocks unpaid completion
-    assert (
-        await client.post(f"/api/v1/bookings/{booking_id}/en-route", headers=helper_headers)
-    ).status_code == 200
-    assert (
-        await client.post(f"/api/v1/bookings/{booking_id}/start", headers=helper_headers)
-    ).status_code == 200
-
-    blocked_complete = await client.post(
-        f"/api/v1/bookings/{booking_id}/complete",
+    # 8. Hard 402 escrow gate blocks en_route until customer funds Paystack escrow
+    blocked_en_route = await client.post(
+        f"/api/v1/bookings/{booking_id}/en-route",
         headers=helper_headers,
     )
-    assert blocked_complete.status_code == 402
-    assert blocked_complete.json()["code"] == "PAYMENT_REQUIRED"
+    assert blocked_en_route.status_code == 402
+    assert blocked_en_route.json()["code"] == "PAYMENT_REQUIRED"
 
-    # 9. Paystack checkout charges agreed counter-offer price + grossed-up customer fee
+    # 9. Paystack checkout in accepted status charges agreed counter-offer price + customer fee
     init_res = await client.post(
         "/api/v1/payments/initiate",
         headers=customer_headers,
@@ -516,13 +509,43 @@ async def test_m2_full_marketplace_lifecycle_end_to_end(
     )
     assert replay_hook.status_code == 200
 
-    # 10. Complete booking -> triggers 90/10 split payout -> transfer.success settles it
-    complete_res = await client.post(
-        f"/api/v1/bookings/{booking_id}/complete",
+    # 10. Helper transitions en_route (with coords) -> start -> mark-done -> customer confirm
+    en_route_res = await client.post(
+        f"/api/v1/bookings/{booking_id}/en-route",
+        headers=helper_headers,
+        json={"latitude": 6.4470, "longitude": 3.4715},
+    )
+    assert en_route_res.status_code == 200
+    assert en_route_res.json()["status"] == "en_route"
+    assert en_route_res.json()["en_route_at"] is not None
+
+    start_res = await client.post(
+        f"/api/v1/bookings/{booking_id}/start",
         headers=helper_headers,
     )
-    assert complete_res.status_code == 200
-    assert complete_res.json()["status"] == "completed"
+    assert start_res.status_code == 200
+    assert start_res.json()["status"] == "in_progress"
+
+    mark_done_res = await client.post(
+        f"/api/v1/bookings/{booking_id}/mark-done",
+        headers=helper_headers,
+    )
+    assert mark_done_res.status_code == 200
+    assert mark_done_res.json()["status"] == "awaiting_confirmation"
+    assert mark_done_res.json()["helper_completed_at"] is not None
+
+    # Helper dashboard shows locked awaiting_confirmation escrow before customer confirms
+    pre_earnings = await client.get("/api/v1/helpers/me/earnings", headers=helper_headers)
+    assert pre_earnings.status_code == 200
+    assert pre_earnings.json()["awaiting_confirmation_count"] == 1
+    assert pre_earnings.json()["awaiting_confirmation_kobo"] > 0
+
+    confirm_res = await client.post(
+        f"/api/v1/bookings/{booking_id}/confirm",
+        headers=customer_headers,
+    )
+    assert confirm_res.status_code == 200
+    assert confirm_res.json()["status"] == "completed"
 
     pay_summary = await client.get(
         f"/api/v1/payments/bookings/{booking_id}",
@@ -556,6 +579,16 @@ async def test_m2_full_marketplace_lifecycle_end_to_end(
     assert payouts_res.status_code == 200
     assert payouts_res.json()["total"] == 1
     assert payouts_res.json()["items"][0]["status"] == "success"
+
+    post_earnings = await client.get("/api/v1/helpers/me/earnings", headers=helper_headers)
+    assert post_earnings.status_code == 200
+    assert post_earnings.json()["today"]["settled_kobo"] == pay_data["payout"]["amount_kobo"]
+    assert post_earnings.json()["awaiting_confirmation_count"] == 0
+
+    stats_res = await client.get("/api/v1/helpers/me/stats", headers=helper_headers)
+    assert stats_res.status_code == 200
+    assert stats_res.json()["completed_jobs_count"] == 1
+    assert stats_res.json()["on_time_rate"] == 100.0
 
     # 11. Customer submits 5-star review -> updates avg_rating & trust_score; blocks double review
     review_res = await client.post(

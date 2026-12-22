@@ -11,6 +11,8 @@ from app.db.base import Base, TimestampMixin, UUIDPrimaryKeyMixin
 # import makes the mapper fail with "failed to locate a name".
 from app.modules.categories.model import ServiceCategory
 from sqlalchemy import (
+    JSON,
+    Boolean,
     CheckConstraint,
     DateTime,
     Enum,
@@ -23,11 +25,14 @@ from sqlalchemy import (
     UniqueConstraint,
     text,
 )
+from sqlalchemy.dialects import postgresql
 from sqlalchemy.dialects.postgresql import UUID
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 if TYPE_CHECKING:
     from app.modules.users.model import User
+
+_JSONType = JSON().with_variant(postgresql.JSONB(), "postgresql")
 
 
 class Booking(UUIDPrimaryKeyMixin, TimestampMixin, Base):
@@ -45,6 +50,7 @@ class Booking(UUIDPrimaryKeyMixin, TimestampMixin, Base):
                 "helper_id IS NOT NULL AND status IN ('en_route', 'in_progress')"
             ),
         ),
+        Index("ix_bookings_status_accepted_at", "status", "accepted_at"),
     )
 
     customer_id: Mapped[uuid.UUID] = mapped_column(
@@ -64,6 +70,7 @@ class Booking(UUIDPrimaryKeyMixin, TimestampMixin, Base):
             "accepted",
             "en_route",
             "in_progress",
+            "awaiting_confirmation",
             "completed",
             "cancelled",
             "disputed",
@@ -114,7 +121,38 @@ class Booking(UUIDPrimaryKeyMixin, TimestampMixin, Base):
         ForeignKey("users.id", ondelete="SET NULL"),
         nullable=True,
     )
+    accepted_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True),
+        nullable=True,
+    )
+    en_route_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True),
+        nullable=True,
+    )
+    started_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True),
+        nullable=True,
+    )
+    helper_completed_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True),
+        nullable=True,
+        index=True,
+    )
     completed_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True),
+        nullable=True,
+    )
+    auto_confirmed: Mapped[bool] = mapped_column(
+        Boolean,
+        nullable=False,
+        default=False,
+        server_default=text("false"),
+    )
+    stale_accepted_nudge_sent_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True),
+        nullable=True,
+    )
+    stale_in_progress_nudge_sent_at: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True),
         nullable=True,
     )
@@ -142,7 +180,8 @@ class Booking(UUIDPrimaryKeyMixin, TimestampMixin, Base):
         "matched": ["accepted", "requested", "cancelled"],
         "accepted": ["en_route", "requested", "cancelled"],
         "en_route": ["in_progress"],
-        "in_progress": ["completed", "disputed"],
+        "in_progress": ["awaiting_confirmation", "disputed"],
+        "awaiting_confirmation": ["completed", "disputed"],
         "completed": [],
         "cancelled": [],
         "disputed": ["completed", "cancelled"],
@@ -182,6 +221,7 @@ class BookingOffer(UUIDPrimaryKeyMixin, TimestampMixin, Base):
             "declined",
             "superseded",
             "expired",
+            "no_show",
             name="booking_offer_status_enum",
         ),
         nullable=False,
@@ -194,3 +234,54 @@ class BookingOffer(UUIDPrimaryKeyMixin, TimestampMixin, Base):
 
     booking: Mapped[Booking] = relationship("Booking", back_populates="offers")
     helper: Mapped["User"] = relationship("User", foreign_keys=[helper_id])
+
+
+class BookingDispute(UUIDPrimaryKeyMixin, TimestampMixin, Base):
+    """Formal dispute opened on an in-progress or awaiting-confirmation booking."""
+
+    __tablename__ = "booking_disputes"
+
+    booking_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("bookings.id", ondelete="CASCADE"),
+        unique=True,
+        nullable=False,
+        index=True,
+    )
+    opened_by: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("users.id", ondelete="RESTRICT"),
+        nullable=False,
+        index=True,
+    )
+    reason: Mapped[str] = mapped_column(String(100), nullable=False)
+    details: Mapped[str] = mapped_column(Text, nullable=False)
+    evidence_photo_keys: Mapped[list[str]] = mapped_column(
+        _JSONType,
+        default=list,
+        server_default=text("'[]'"),
+        nullable=False,
+    )
+    status: Mapped[str] = mapped_column(
+        Enum(
+            "open",
+            "resolved_completed",
+            "resolved_cancelled",
+            name="dispute_status_enum",
+        ),
+        nullable=False,
+        default="open",
+        server_default=text("'open'"),
+        index=True,
+    )
+    resolved_by: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("users.id", ondelete="SET NULL"),
+        nullable=True,
+    )
+    resolution_notes: Mapped[str | None] = mapped_column(Text, nullable=True)
+    resolved_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+    booking: Mapped[Booking] = relationship("Booking", foreign_keys=[booking_id])
+    opener: Mapped["User"] = relationship("User", foreign_keys=[opened_by])
+    resolver: Mapped["User | None"] = relationship("User", foreign_keys=[resolved_by])

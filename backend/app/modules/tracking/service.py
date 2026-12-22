@@ -102,7 +102,17 @@ def distance_to_polyline_meters(
 
 
 class TrackingLifecycleHook(Protocol):
-    """Protocol invoked by BookingService when a booking leaves the ``en_route`` state."""
+    """Protocol invoked by BookingService during ``en_route`` entry and exit."""
+
+    async def on_booking_entered_en_route(
+        self,
+        booking_id: uuid.UUID,
+        *,
+        latitude: float,
+        longitude: float,
+    ) -> None:
+        """Seed Redis location snapshot and broadcast initial helper position."""
+        ...
 
     async def on_booking_left_en_route(
         self,
@@ -146,6 +156,30 @@ class RedisTrackingLifecycleHook:
     ) -> None:
         self._redis = redis_client
         self._manager = manager
+
+    async def on_booking_entered_en_route(
+        self,
+        booking_id: uuid.UUID,
+        *,
+        latitude: float,
+        longitude: float,
+    ) -> None:
+        """Seed Redis location snapshot and broadcast initial helper coordinates."""
+        state = CachedLocationState(
+            latitude=latitude,
+            longitude=longitude,
+            updated_at=datetime.now(UTC),
+        )
+        await self._manager.set_location(booking_id, state, redis_client=self._redis)
+        await self._manager.publish_event(
+            booking_id,
+            state.to_event(booking_id),
+            redis_client=self._redis,
+        )
+        logger.info(
+            "tracking_seeded_on_en_route",
+            booking_id=str(booking_id),
+        )
 
     async def on_booking_left_en_route(
         self,

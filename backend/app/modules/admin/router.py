@@ -11,20 +11,23 @@ from app.core.security import RequireAdmin, TokenPayload
 from app.core.storage import StorageBackend, get_storage_backend
 from app.db.session import get_db
 from app.modules.admin.schemas import (
+    AdminDisputeItem,
     AdminUserActionResponse,
     AdminUserDetailResponse,
     AdminVerificationItem,
     BookingStatsResponse,
     CreateCategoryRequest,
     PaginatedAdminBookingsResponse,
+    PaginatedAdminDisputesResponse,
     PaginatedAdminUsersResponse,
     PaginatedAdminVerificationsResponse,
     RejectVerificationRequest,
+    ResolveDisputeRequest,
     UpdateCategoryRequest,
     UserRole,
 )
 from app.modules.admin.service import AdminService
-from app.modules.bookings.schemas import BookingStatus
+from app.modules.bookings.schemas import BookingStatus, DisputeStatus
 from app.modules.bookings.service import ensure_utc
 from app.modules.categories.schemas import CategoryResponse
 from app.modules.notifications.service import (
@@ -32,6 +35,8 @@ from app.modules.notifications.service import (
     get_background_tasks,
     get_notification_service,
 )
+from app.modules.payments.router import _get_service as _get_payment_service
+from app.modules.payments.service import PaymentService
 from app.modules.users.schemas import VerificationStatus
 from app.schemas.errors import error_responses
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query
@@ -98,12 +103,14 @@ def _get_service(
     settings: Annotated[Settings, Depends(get_settings)],
     storage_backend: Annotated[StorageBackend, Depends(_get_storage_backend)],
     notification_service: Annotated[NotificationService, Depends(_get_notification_service)],
+    payment_service: Annotated[PaymentService, Depends(_get_payment_service)],
 ) -> AdminService:
     return AdminService(
         db=db,
         storage_backend=storage_backend,
         notification_service=notification_service,
         presigned_url_expire_seconds=settings.S3_PRESIGNED_URL_EXPIRE_SECONDS,
+        payment_service=payment_service,
     )
 
 
@@ -397,3 +404,51 @@ async def get_booking_stats(
 ) -> BookingStatsResponse:
     """Return booking counts by status and rolling 7-day volume comparison."""
     return await service.get_booking_stats()
+
+
+# ─── Disputes Queue ───────────────────────────────────────────────────────────
+
+
+@router.get(
+    "/disputes",
+    response_model=PaginatedAdminDisputesResponse,
+    status_code=200,
+    summary="List booking disputes queue (admin)",
+    responses=error_responses(401, 403, 422),
+)
+async def list_disputes(
+    _current_admin: Annotated[TokenPayload, RequireAdmin],
+    service: Annotated[AdminService, Depends(_get_service)],
+    status: Annotated[DisputeStatus | None, Query()] = "open",
+    include_all: Annotated[bool, Query()] = False,
+    page: Annotated[int, Query(ge=1)] = 1,
+    page_size: Annotated[int, Query(ge=1, le=50)] = 20,
+) -> PaginatedAdminDisputesResponse:
+    """List booking disputes (defaults to open queue with presigned evidence URLs)."""
+    effective_status = None if include_all else status
+    return await service.list_disputes(
+        status=effective_status,
+        page=page,
+        page_size=page_size,
+    )
+
+
+@router.post(
+    "/disputes/{dispute_id}/resolve",
+    response_model=AdminDisputeItem,
+    status_code=200,
+    summary="Resolve an open booking dispute (release payout or refund customer)",
+    responses=error_responses(401, 403, 404, 409, 422),
+)
+async def resolve_dispute(
+    dispute_id: uuid.UUID,
+    payload: ResolveDisputeRequest,
+    current_admin: Annotated[TokenPayload, RequireAdmin],
+    service: Annotated[AdminService, Depends(_get_service)],
+) -> AdminDisputeItem:
+    """Resolve an open dispute, transitioning the booking and triggering payout or refund."""
+    return await service.resolve_dispute(
+        admin_id=_parse_admin_id(current_admin),
+        dispute_id=dispute_id,
+        payload=payload,
+    )

@@ -62,7 +62,7 @@ DEFAULT_PRESIGNED_URL_TTL_SECONDS: int = 900  # 15 minutes
 
 UNAVAILABLE_BOOKING_STATUSES: frozenset[str] = frozenset({"requested", "matched"})
 WRITABLE_BOOKING_STATUSES: frozenset[str] = frozenset(
-    {"accepted", "en_route", "in_progress", "disputed"}
+    {"accepted", "en_route", "in_progress", "awaiting_confirmation", "disputed"}
 )
 
 

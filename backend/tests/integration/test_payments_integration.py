@@ -189,22 +189,16 @@ async def test_payment_during_in_progress_gates_complete_and_triggers_payout(
     assert (
         await client.post(f"/api/v1/bookings/{booking_id}/accept", headers=helper_headers)
     ).status_code == 200
-    assert (
-        await client.post(f"/api/v1/bookings/{booking_id}/en-route", headers=helper_headers)
-    ).status_code == 200
-    assert (
-        await client.post(f"/api/v1/bookings/{booking_id}/start", headers=helper_headers)
-    ).status_code == 200
 
-    # Complete blocked (402) before customer pays
-    unpaid_complete = await client.post(
-        f"/api/v1/bookings/{booking_id}/complete",
+    # en_route blocked (402) before customer funds escrow
+    unpaid_en_route = await client.post(
+        f"/api/v1/bookings/{booking_id}/en-route",
         headers=helper_headers,
     )
-    assert unpaid_complete.status_code == 402
-    assert unpaid_complete.json()["code"] == "PAYMENT_REQUIRED"
+    assert unpaid_en_route.status_code == 402
+    assert unpaid_en_route.json()["code"] == "PAYMENT_REQUIRED"
 
-    # Customer initiates payment while in_progress (bears Paystack checkout fee)
+    # Customer initiates escrow payment while accepted (bears Paystack checkout fee)
     init_res = await client.post(
         "/api/v1/payments/initiate",
         headers=customer_headers,
@@ -236,13 +230,26 @@ async def test_payment_during_in_progress_gates_complete_and_triggers_payout(
     assert charge_hook.status_code == 200
     assert charge_hook.json()["handled"] is True
 
-    # Now helper completes booking -> triggers 90% payout in processing state
-    complete_res = await client.post(
-        f"/api/v1/bookings/{booking_id}/complete",
+    # Helper heads en_route -> starts -> marks done -> customer confirms -> triggers 90% payout
+    assert (
+        await client.post(f"/api/v1/bookings/{booking_id}/en-route", headers=helper_headers)
+    ).status_code == 200
+    assert (
+        await client.post(f"/api/v1/bookings/{booking_id}/start", headers=helper_headers)
+    ).status_code == 200
+    mark_done_res = await client.post(
+        f"/api/v1/bookings/{booking_id}/mark-done",
         headers=helper_headers,
     )
-    assert complete_res.status_code == 200
-    assert complete_res.json()["status"] == "completed"
+    assert mark_done_res.status_code == 200
+    assert mark_done_res.json()["status"] == "awaiting_confirmation"
+
+    confirm_res = await client.post(
+        f"/api/v1/bookings/{booking_id}/confirm",
+        headers=customer_headers,
+    )
+    assert confirm_res.status_code == 200
+    assert confirm_res.json()["status"] == "completed"
 
     summary = await client.get(
         f"/api/v1/payments/bookings/{booking_id}",

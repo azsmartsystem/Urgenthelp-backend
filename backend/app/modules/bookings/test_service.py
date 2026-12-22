@@ -9,24 +9,30 @@ from app.core.exceptions import (
     BookingAlreadyAcceptedError,
     BookingNotFoundError,
     BookingOfferNotFoundError,
+    BookingPriceLockedError,
     BookingStateError,
     CategoryNotFoundError,
+    DisputeAlreadyExistsError,
     ForbiddenError,
     HelperBusyError,
     HelperNotFoundError,
     HelperPayoutAccountRequiredError,
     InactiveUserError,
     NoAvailableHelpersError,
+    NoShowGraceNotElapsedError,
     PaymentRequiredError,
     PriceOutOfRangeError,
 )
 from app.core.security import TokenPayload, get_current_user
+from app.core.storage import InMemoryStorageBackend
 from app.main import app
-from app.modules.bookings.model import Booking, BookingOffer
+from app.modules.bookings.model import Booking, BookingDispute, BookingOffer
 from app.modules.bookings.router import _get_service as _get_booking_service
 from app.modules.bookings.schemas import (
+    BookingLocationUpdateRequest,
     CounterOfferRequest,
     CreateBookingRequest,
+    OpenDisputeRequest,
     PaginatedBookingsResponse,
     RescheduleBookingRequest,
 )
@@ -244,6 +250,12 @@ def test_booking_state_machine_transitions() -> None:
     assert not b.can_transition_to("cancelled")
 
     b.status = "in_progress"
+    assert b.can_transition_to("awaiting_confirmation")
+    assert b.can_transition_to("disputed")
+    assert not b.can_transition_to("completed")
+    assert not b.can_transition_to("cancelled")
+
+    b.status = "awaiting_confirmation"
     assert b.can_transition_to("completed")
     assert b.can_transition_to("disputed")
     assert not b.can_transition_to("cancelled")
@@ -683,21 +695,7 @@ async def test_en_route_start_and_complete_lifecycle_increments_completed_jobs()
     booking = _make_booking(customer, cat, status="accepted", helper_id=helper.id)
     service_db = AsyncMock()
 
-    # accepted -> en_route
-    service_db.execute = AsyncMock(side_effect=[_scalar_result(helper), _scalar_result(booking)])
-    res = await BookingService(db=service_db, push_provider=MockPushProvider()).mark_en_route(
-        booking.id, helper.id
-    )
-    assert res.status == "en_route"
-
-    # en_route -> in_progress
-    service_db.execute = AsyncMock(side_effect=[_scalar_result(helper), _scalar_result(booking)])
-    res = await BookingService(db=service_db, push_provider=MockPushProvider()).start_booking(
-        booking.id, helper.id
-    )
-    assert res.status == "in_progress"
-
-    # Unpaid booking cannot be completed -> PaymentRequiredError (402)
+    # Unpaid accepted booking cannot transition to en_route -> PaymentRequiredError (402)
     service_db.execute = AsyncMock(
         side_effect=[
             _scalar_result(helper),
@@ -706,11 +704,10 @@ async def test_en_route_start_and_complete_lifecycle_increments_completed_jobs()
         ]
     )
     with pytest.raises(PaymentRequiredError):
-        await BookingService(db=service_db, push_provider=MockPushProvider()).complete_booking(
+        await BookingService(db=service_db, push_provider=MockPushProvider()).mark_en_route(
             booking.id, helper.id
         )
 
-    # in_progress -> completed (paid)
     paid_payment = Payment(
         id=uuid.uuid4(),
         booking_id=booking.id,
@@ -723,19 +720,68 @@ async def test_en_route_start_and_complete_lifecycle_increments_completed_jobs()
         helper_payout_kobo=720_000,
         status="paid",
     )
+
+    # accepted -> en_route (paid + optional coords seeds tracking hook)
+    tracking_hook = AsyncMock()
     service_db.execute = AsyncMock(
         side_effect=[
             _scalar_result(helper),
             _scalar_result(booking),
-            _scalar_result(paid_payment),
+            _scalar_result(paid_payment.id),
+        ]
+    )
+    res = await BookingService(
+        db=service_db,
+        push_provider=MockPushProvider(),
+        tracking_lifecycle=tracking_hook,
+    ).mark_en_route(booking.id, helper.id, latitude=6.4474, longitude=3.4723)
+    assert res.status == "en_route"
+    assert res.en_route_at is not None
+    tracking_hook.on_booking_entered_en_route.assert_awaited_once_with(
+        booking.id, latitude=6.4474, longitude=3.4723
+    )
+
+    # en_route -> in_progress
+    service_db.execute = AsyncMock(side_effect=[_scalar_result(helper), _scalar_result(booking)])
+    res = await BookingService(db=service_db, push_provider=MockPushProvider()).start_booking(
+        booking.id, helper.id
+    )
+    assert res.status == "in_progress"
+    assert res.started_at is not None
+
+    # in_progress -> awaiting_confirmation (helper mark-done)
+    service_db.execute = AsyncMock(
+        side_effect=[
+            _scalar_result(helper),
+            _scalar_result(booking),
+            _scalar_result(paid_payment.id),
+        ]
+    )
+    res = await BookingService(db=service_db, push_provider=MockPushProvider()).mark_done(
+        booking.id, helper.id
+    )
+    assert res.status == "awaiting_confirmation"
+    assert res.helper_completed_at is not None
+
+    # awaiting_confirmation -> completed (customer confirm triggers payout & increments count)
+    mock_payment_service = AsyncMock()
+    service_db.execute = AsyncMock(
+        side_effect=[
+            _scalar_result(customer),
+            _scalar_result(booking),
+            _scalar_result(paid_payment.id),
             _scalar_result(profile),
         ]
     )
-    res = await BookingService(db=service_db, push_provider=MockPushProvider()).complete_booking(
-        booking.id, helper.id
-    )
+    res = await BookingService(
+        db=service_db,
+        push_provider=MockPushProvider(),
+        payment_service=mock_payment_service,
+    ).confirm_completion(booking.id, customer.id)
     assert res.status == "completed"
+    assert res.auto_confirmed is False
     assert profile.completed_jobs_count == 5
+    mock_payment_service.trigger_booking_payout.assert_awaited_once_with(booking)
 
 
 @pytest.mark.asyncio
@@ -1062,7 +1108,9 @@ async def test_reschedule_booking_transitions_clears_offers_notifies_and_reprice
     accepted.agreed_price = 5000.0
     accepted.offers = [_make_offer(accepted, helper.id, status="accepted")]
     db = AsyncMock()
-    db.execute = AsyncMock(side_effect=[_scalar_result(customer), _scalar_result(accepted)])
+    db.execute = AsyncMock(
+        side_effect=[_scalar_result(customer), _scalar_result(accepted), _scalar_result(None)]
+    )
     push = MockPushProvider()
     res = await BookingService(db=db, push_provider=push).reschedule_booking(
         accepted.id, customer.id, next_monday
@@ -1200,11 +1248,15 @@ async def test_suspended_helper_can_drain_assigned_booking_but_cannot_accept_off
         side_effect=[
             _scalar_result(suspended_helper),
             _scalar_result(assigned),
+            _scalar_result(paid_payment.id),
             _scalar_result(suspended_helper),
             _scalar_result(assigned),
             _scalar_result(suspended_helper),
             _scalar_result(assigned),
-            _scalar_result(paid_payment),
+            _scalar_result(paid_payment.id),
+            _scalar_result(customer),
+            _scalar_result(assigned),
+            _scalar_result(paid_payment.id),
             _scalar_result(profile),
         ]
     )
@@ -1213,7 +1265,9 @@ async def test_suspended_helper_can_drain_assigned_booking_but_cannot_accept_off
     assert res_en_route.status == "en_route"
     res_started = await svc_drain.start_booking(assigned.id, suspended_helper.id)
     assert res_started.status == "in_progress"
-    res_completed = await svc_drain.complete_booking(assigned.id, suspended_helper.id)
+    res_done = await svc_drain.mark_done(assigned.id, suspended_helper.id)
+    assert res_done.status == "awaiting_confirmation"
+    res_completed = await svc_drain.confirm_completion(assigned.id, customer.id)
     assert res_completed.status == "completed"
     assert profile.completed_jobs_count == 3
 
@@ -1492,6 +1546,7 @@ async def test_counter_offer_valid_notifies_customer_and_enforces_rules() -> Non
             _scalar_result(helper),
             _scalar_result(booking),
             _scalar_result(_make_profile(helper)),
+            _scalar_result(None),
         ]
     )
     push = MockPushProvider()
@@ -1523,6 +1578,7 @@ async def test_counter_offer_valid_notifies_customer_and_enforces_rules() -> Non
             _scalar_result(helper),
             _scalar_result(booking_oob),
             _scalar_result(_make_profile(helper)),
+            _scalar_result(None),
         ]
     )
     with pytest.raises(PriceOutOfRangeError):
@@ -1759,3 +1815,211 @@ async def test_estimate_booking_price_returns_bounds_without_persisting() -> Non
             customer_id=customer.id,
             payload=EstimateBookingPriceRequest(category_id=uuid.uuid4()),
         )
+
+
+# ─── Week 9: No-Show Rematch, Price Lock & Disputes Tests ────────────────────
+
+
+@pytest.mark.asyncio
+async def test_no_show_rematch_enforces_grace_carries_escrow_and_locks_counter_offers() -> None:
+    customer = _make_user(role="customer")
+    absent_helper = _make_user(role="helper", full_name="NoShow Helper")
+    new_helper = _make_user(role="helper", full_name="Replacement Helper")
+    cat = _make_category()
+    now = datetime.now(UTC)
+
+    booking = _make_booking(customer, cat, status="accepted", helper_id=absent_helper.id)
+    booking.agreed_price = 9500.0
+    booking.accepted_at = now - timedelta(minutes=10)
+    offer = _make_offer(booking, absent_helper.id, status="accepted", proposed_price=9500.0)
+    booking.offers = [offer]
+
+    paid_recent = Payment(
+        id=uuid.uuid4(),
+        booking_id=booking.id,
+        customer_id=customer.id,
+        reference="UH-paid-1",
+        amount_kobo=950_000,
+        customer_fee_kobo=25_000,
+        total_charged_kobo=975_000,
+        platform_commission_kobo=95_000,
+        helper_payout_kobo=855_000,
+        status="paid",
+        paid_at=now - timedelta(minutes=10),
+    )
+
+    # 1. Within 30-min grace window -> NoShowGraceNotElapsedError
+    db_early = AsyncMock()
+    db_early.execute = AsyncMock(
+        side_effect=[
+            _scalar_result(customer),
+            _scalar_result(booking),
+            _scalar_result(paid_recent),
+        ]
+    )
+    with pytest.raises(NoShowGraceNotElapsedError):
+        await BookingService(db=db_early, push_provider=MockPushProvider()).no_show_rematch(
+            booking.id, customer.id
+        )
+
+    # 2. Past 30-min grace window -> reverts to requested, marks offer no_show, keeps agreed_price
+    paid_old = Payment(
+        id=paid_recent.id,
+        booking_id=booking.id,
+        customer_id=customer.id,
+        reference="UH-paid-1",
+        amount_kobo=950_000,
+        customer_fee_kobo=25_000,
+        total_charged_kobo=975_000,
+        platform_commission_kobo=95_000,
+        helper_payout_kobo=855_000,
+        status="paid",
+        paid_at=now - timedelta(minutes=45),
+    )
+    db_rematch = AsyncMock()
+    db_rematch.execute = AsyncMock(
+        side_effect=[
+            _scalar_result(customer),
+            _scalar_result(booking),
+            _scalar_result(paid_old),
+        ]
+    )
+    res = await BookingService(db=db_rematch, push_provider=MockPushProvider()).no_show_rematch(
+        booking.id, customer.id
+    )
+    assert res.status == "requested"
+    assert res.helper_id is None
+    assert res.agreed_price == 9500.0  # price-locked escrow carryover!
+    assert offer.status == "no_show"
+
+    # 3. Replacement helper CANNOT counter-offer on a paid booking -> BookingPriceLockedError
+    booking.status = "matched"
+    new_offer = _make_offer(booking, new_helper.id, rank=1, status="pending")
+    booking.offers.append(new_offer)
+    db_locked = AsyncMock()
+    db_locked.execute = AsyncMock(
+        side_effect=[
+            _scalar_result(new_helper),
+            _scalar_result(booking),
+            _scalar_result(_make_profile(new_helper)),
+            _scalar_result(paid_old.id),
+        ]
+    )
+    with pytest.raises(BookingPriceLockedError):
+        await BookingService(db=db_locked, push_provider=MockPushProvider()).counter_offer(
+            booking.id, new_helper.id, CounterOfferRequest(proposed_price=10000.0)
+        )
+
+
+@pytest.mark.asyncio
+async def test_open_dispute_upload_evidence_and_get_dispute() -> None:
+    customer = _make_user(role="customer")
+    helper = _make_user(role="helper")
+    cat = _make_category()
+    booking = _make_booking(customer, cat, status="awaiting_confirmation", helper_id=helper.id)
+    storage = InMemoryStorageBackend()
+
+    def _populate_dispute(obj: object) -> None:
+        if isinstance(obj, BookingDispute):
+            now = datetime.now(UTC)
+            obj.id = uuid.uuid4()
+            obj.created_at = now
+            obj.updated_at = now
+
+    db = AsyncMock()
+    db.add = MagicMock()
+    db.refresh = AsyncMock(side_effect=_populate_dispute)
+    db.execute = AsyncMock(
+        side_effect=[
+            _scalar_result(customer),
+            _scalar_result(booking),
+            _scalar_result(None),
+        ]
+    )
+
+    svc = BookingService(
+        db=db,
+        push_provider=MockPushProvider(),
+        storage_backend=storage,
+    )
+    dispute_resp = await svc.open_dispute(
+        booking.id,
+        customer.id,
+        OpenDisputeRequest(
+            reason="Poor quality of work",
+            details="The sink pipe still leaks heavily when the tap runs.",
+        ),
+    )
+    assert dispute_resp.status == "open"
+    assert dispute_resp.reason == "Poor quality of work"
+    assert booking.status == "disputed"
+
+    # Duplicate dispute blocked
+    existing_dispute = BookingDispute(
+        id=dispute_resp.id,
+        booking_id=booking.id,
+        opened_by=customer.id,
+        reason=dispute_resp.reason,
+        details=dispute_resp.details,
+        evidence_photo_keys=[],
+        status="open",
+        created_at=dispute_resp.created_at,
+        updated_at=dispute_resp.updated_at,
+    )
+    booking.status = "awaiting_confirmation"
+    db_dup = AsyncMock()
+    db_dup.execute = AsyncMock(
+        side_effect=[
+            _scalar_result(customer),
+            _scalar_result(booking),
+            _scalar_result(existing_dispute),
+        ]
+    )
+    with pytest.raises(DisputeAlreadyExistsError):
+        await BookingService(db=db_dup, push_provider=MockPushProvider()).open_dispute(
+            booking.id,
+            customer.id,
+            OpenDisputeRequest(reason="Other", details="Duplicate dispute attempt."),
+        )
+
+    # Upload PNG evidence photo
+    png_bytes = (
+        b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01"
+        b"\x08\x06\x00\x00\x00\x1f\x15\xc4\x89\x00\x00\x00\nIDATx\x9cc\x00\x01"
+        b"\x00\x00\x05\x00\x01\r\n-\xb4\x00\x00\x00\x00IEND\xaeB`\x82"
+    )
+
+    class _FakeUpload:
+        def __init__(self, payload: bytes) -> None:
+            self._payload = payload
+            self._offset = 0
+
+        async def read(self, size: int = -1) -> bytes:
+            if self._offset >= len(self._payload):
+                return b""
+            chunk = (
+                self._payload[self._offset :]
+                if size < 0
+                else self._payload[self._offset : self._offset + size]
+            )
+            self._offset += len(chunk)
+            return chunk
+
+    db_ev = AsyncMock()
+    db_ev.execute = AsyncMock(
+        side_effect=[_scalar_result(customer), _scalar_result(existing_dispute)]
+    )
+    ev_resp = await BookingService(
+        db=db_ev,
+        push_provider=MockPushProvider(),
+        storage_backend=storage,
+    ).upload_dispute_evidence(booking.id, customer.id, _FakeUpload(png_bytes))
+    assert len(ev_resp.evidence_photo_urls) == 1
+    assert len(existing_dispute.evidence_photo_keys) == 1
+
+
+def test_location_update_request_rejects_null_island() -> None:
+    with pytest.raises(ValidationError, match=r"0\.0, 0\.0"):
+        BookingLocationUpdateRequest(latitude=0.0, longitude=0.0)
+    ok = BookingLocationUpdateRequest(latitude=6.4474, longitude=3.4723)
+    assert ok.latitude == 6.4474

@@ -170,3 +170,60 @@ class NearbyHelperResponse(AppBaseModel):
     distance_km: float
     is_busy: bool = False
     categories: list[HelperCategorySummary]
+
+
+class UpdateAvailabilityRequest(AppBaseModel):
+    """Dedicated online/offline availability toggle payload."""
+
+    model_config = ConfigDict(
+        from_attributes=True,
+        strict=True,
+        populate_by_name=True,
+        extra="forbid",
+        json_schema_extra={"examples": [{"is_available": True}]},
+    )
+
+    is_available: bool
+
+
+class HelperAvailabilityResponse(AppBaseModel):
+    """Result of toggling a helper's online availability."""
+
+    is_available: bool
+
+
+class EarningsPeriodBreakdown(AppBaseModel):
+    """Helper earnings totals for a single WAT time window."""
+
+    settled_kobo: int = 0
+    settled_ngn: float = 0.0
+    pending_kobo: int = 0
+    pending_ngn: float = 0.0
+    jobs_count: int = 0
+
+
+class HelperEarningsResponse(AppBaseModel):
+    """Helper earnings summary broken down in Africa/Lagos (WAT) plus locked escrow."""
+
+    currency: str = "NGN"
+    timezone: str = "Africa/Lagos"
+    today: EarningsPeriodBreakdown
+    this_week: EarningsPeriodBreakdown
+    this_month: EarningsPeriodBreakdown
+    all_time: EarningsPeriodBreakdown
+    awaiting_confirmation_kobo: int = 0
+    awaiting_confirmation_ngn: float = 0.0
+    awaiting_confirmation_count: int = 0
+
+
+class HelperStatsResponse(AppBaseModel):
+    """Helper performance metrics for dashboard and profile cards."""
+
+    avg_rating: float
+    reviews_count: int
+    completed_jobs_count: int
+    trust_score: float
+    on_time_rate: float | None = None
+    on_time_jobs_sample: int = 0
+    is_available: bool
+    is_id_verified: bool

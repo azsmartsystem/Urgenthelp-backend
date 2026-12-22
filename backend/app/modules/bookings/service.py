@@ -9,23 +9,30 @@ from app.core.exceptions import (
     BookingAlreadyAcceptedError,
     BookingNotFoundError,
     BookingOfferNotFoundError,
+    BookingPriceLockedError,
     BookingStateError,
     CategoryNotFoundError,
+    DisputeAlreadyExistsError,
+    DisputeNotFoundError,
     ForbiddenError,
     HelperBusyError,
     HelperNotFoundError,
     HelperPayoutAccountRequiredError,
     InactiveUserError,
     NoAvailableHelpersError,
+    NoShowGraceNotElapsedError,
     PaymentRequiredError,
     PriceOutOfRangeError,
+    StorageError,
     UserNotFoundError,
 )
 from app.core.geo import bounding_box, haversine_km
+from app.core.storage import AsyncReadableFile, StorageBackend, validate_image_upload
 from app.engines.matching import HelperCandidate, JobRequest, rank_helpers, score_helper
 from app.engines.pricing import PricingRequest, recommend_price
-from app.modules.bookings.model import Booking, BookingOffer
+from app.modules.bookings.model import Booking, BookingDispute, BookingOffer
 from app.modules.bookings.schemas import (
+    BookingDisputeResponse,
     BookingOfferSummary,
     BookingResponse,
     BookingSortBy,
@@ -34,12 +41,14 @@ from app.modules.bookings.schemas import (
     CounterOfferRequest,
     CreateBookingRequest,
     CreateBookingResponse,
+    DisputeStatus,
     EstimateBookingPriceRequest,
     EstimateBookingPriceResponse,
     MatchBookingResponse,
     MatchCandidateSchema,
     MatchingMode,
     OfferStatus,
+    OpenDisputeRequest,
     PaginatedBookingsResponse,
     PriceRangeSchema,
     SortOrder,
@@ -64,6 +73,10 @@ MANUAL_MATCH_TOP_N = 10
 MAX_MATCH_SEARCH_RADIUS_KM = 50.0
 DEFAULT_AVG_RESPONSE_MINUTES = 15.0
 DEFAULT_CONFLICT_BUFFER_MINUTES = 30
+DEFAULT_NO_SHOW_GRACE_MINUTES = 30
+MAX_DISPUTE_EVIDENCE_PHOTOS = 4
+MAX_DISPUTE_PHOTO_BYTES = 5 * 1024 * 1024  # 5 MiB
+DEFAULT_PRESIGNED_URL_TTL_SECONDS = 900
 
 
 def ensure_utc(dt: datetime) -> datetime:
@@ -115,6 +128,9 @@ class BookingService:
         payment_service: PaymentService | None = None,
         tracking_lifecycle: TrackingLifecycleHook | None = None,
         notification_service: NotificationService | None = None,
+        storage_backend: StorageBackend | None = None,
+        no_show_grace_minutes: int = DEFAULT_NO_SHOW_GRACE_MINUTES,
+        presigned_url_expire_seconds: int = DEFAULT_PRESIGNED_URL_TTL_SECONDS,
     ) -> None:
         self._db = db
         self._push = push_provider
@@ -122,6 +138,9 @@ class BookingService:
         self._payment_service = payment_service
         self._tracking_lifecycle = tracking_lifecycle
         self._notification_service = notification_service
+        self._storage = storage_backend
+        self._no_show_grace_minutes = no_show_grace_minutes
+        self._presigned_url_expire_seconds = presigned_url_expire_seconds
 
     # ─── Helpers ──────────────────────────────────────────────────────────────
 
@@ -281,9 +300,47 @@ class BookingService:
             agreed_price=booking.agreed_price,
             cancellation_reason=booking.cancellation_reason,
             cancelled_by=booking.cancelled_by,
+            accepted_at=booking.accepted_at,
+            en_route_at=booking.en_route_at,
+            started_at=booking.started_at,
+            helper_completed_at=booking.helper_completed_at,
+            completed_at=booking.completed_at,
+            auto_confirmed=bool(booking.auto_confirmed),
             offers=offers,
             created_at=booking.created_at,
             updated_at=booking.updated_at,
+        )
+
+    async def _to_dispute_response(self, dispute: BookingDispute) -> BookingDisputeResponse:
+        photo_urls: list[str] = []
+        if self._storage is not None:
+            for key in dispute.evidence_photo_keys:
+                try:
+                    url = await self._storage.get_presigned_url(
+                        key,
+                        expires_in=self._presigned_url_expire_seconds,
+                    )
+                    photo_urls.append(url)
+                except Exception as exc:
+                    logger.warning(
+                        "dispute_evidence_presign_failed",
+                        dispute_id=str(dispute.id),
+                        key=key,
+                        error=str(exc),
+                    )
+        return BookingDisputeResponse(
+            id=dispute.id,
+            booking_id=dispute.booking_id,
+            opened_by=dispute.opened_by,
+            reason=dispute.reason,
+            details=dispute.details,
+            evidence_photo_urls=photo_urls,
+            status=cast(DisputeStatus, dispute.status),
+            resolved_by=dispute.resolved_by,
+            resolution_notes=dispute.resolution_notes,
+            resolved_at=dispute.resolved_at,
+            created_at=dispute.created_at,
+            updated_at=dispute.updated_at,
         )
 
     async def _dispatch_user_notification(
@@ -422,6 +479,68 @@ class BookingService:
                 "booking_completed_notification_failed",
                 booking_id=str(booking.id),
                 customer_id=str(booking.customer_id),
+                error=str(exc),
+            )
+
+    async def _notify_customer_status_event(
+        self,
+        booking: Booking,
+        *,
+        event_type: str,
+        title: str,
+        body: str,
+    ) -> None:
+        if self._notification_service is None:
+            return
+        try:
+            await self._notification_service.notify_user(
+                user_id=booking.customer_id,
+                event_type=event_type,
+                title=title,
+                body=body,
+                data={
+                    "event": event_type,
+                    "booking_id": str(booking.id),
+                },
+                commit=True,
+            )
+        except Exception as exc:
+            logger.warning(
+                "booking_customer_notification_failed",
+                booking_id=str(booking.id),
+                event_type=event_type,
+                error=str(exc),
+            )
+
+    async def _notify_user_event(
+        self,
+        *,
+        user_id: uuid.UUID,
+        booking_id: uuid.UUID,
+        event_type: str,
+        title: str,
+        body: str,
+    ) -> None:
+        if self._notification_service is None:
+            return
+        try:
+            await self._notification_service.notify_user(
+                user_id=user_id,
+                event_type=event_type,
+                title=title,
+                body=body,
+                data={
+                    "event": event_type,
+                    "booking_id": str(booking_id),
+                },
+                commit=True,
+            )
+        except Exception as exc:
+            logger.warning(
+                "booking_user_notification_failed",
+                booking_id=str(booking_id),
+                user_id=str(user_id),
+                event_type=event_type,
                 error=str(exc),
             )
 
@@ -709,7 +828,7 @@ class BookingService:
         )
         rows = (await self._db.execute(stmt)).all()
 
-        declined_ids = {o.helper_id for o in booking.offers if o.status == "declined"}
+        excluded_ids = {o.helper_id for o in booking.offers if o.status in ("declined", "no_show")}
         candidate_user_ids = [user.id for _, user in rows]
         busy_ids = await self._get_busy_helper_ids(candidate_user_ids, target_booking=booking)
 
@@ -729,7 +848,7 @@ class BookingService:
                 continue
             if user.latitude is None or user.longitude is None:
                 continue
-            if user.id in declined_ids:
+            if user.id in excluded_ids:
                 continue
             dist = haversine_km(booking.latitude, booking.longitude, user.latitude, user.longitude)
             if dist > profile.service_radius_km:
@@ -949,6 +1068,14 @@ class BookingService:
         )
 
         existing = next((o for o in booking.offers if o.helper_id == helper_id), None)
+        if existing is not None and existing.status == "no_show":
+            raise BookingStateError(
+                detail=(
+                    "This helper was marked as a no-show for this booking and cannot be "
+                    "re-selected."
+                ),
+                context={"booking_id": str(booking_id), "helper_id": str(helper_id)},
+            )
         if existing is not None:
             existing.match_score = match_score
             existing.rank = 1
@@ -1024,6 +1151,8 @@ class BookingService:
         now = datetime.now(UTC)
         booking.status = "accepted"
         booking.helper_id = helper_id
+        booking.accepted_at = now
+        booking.stale_accepted_nudge_sent_at = None
         if booking.agreed_price is None:
             booking.agreed_price = (
                 booking.customer_offer_price
@@ -1109,6 +1238,11 @@ class BookingService:
                 detail="Cannot submit a counter-offer without a recommended price.",
                 context={"booking_id": str(booking_id)},
             )
+        paid_res = await self._db.execute(
+            select(Payment.id).where(Payment.booking_id == booking.id, Payment.status == "paid")
+        )
+        if paid_res.scalar_one_or_none() is not None:
+            raise BookingPriceLockedError(context={"booking_id": str(booking_id)})
         self._assert_price_within_bounds(payload.proposed_price, booking.recommended_price)
 
         target_offer.status = "countered"
@@ -1183,6 +1317,8 @@ class BookingService:
         booking.helper_id = offer.helper_id
         booking.status = "accepted"
         booking.agreed_price = agreed_price
+        booking.accepted_at = now
+        booking.stale_accepted_nudge_sent_at = None
 
         offer.status = "accepted"
         offer.responded_at = now
@@ -1327,8 +1463,11 @@ class BookingService:
         self,
         booking_id: uuid.UUID,
         helper_id: uuid.UUID,
+        *,
+        latitude: float | None = None,
+        longitude: float | None = None,
     ) -> BookingResponse:
-        """Transition an accepted booking to en_route."""
+        """Transition an escrow-funded accepted booking to en_route."""
         await self._get_user(helper_id, required_role="helper")
         booking = await self._get_booking(booking_id, for_update=True)
 
@@ -1338,7 +1477,18 @@ class BookingService:
                 context={"booking_id": str(booking_id), "helper_id": str(helper_id)},
             )
         self._assert_transition(booking, "en_route")
+
+        paid_res = await self._db.execute(
+            select(Payment.id).where(Payment.booking_id == booking.id, Payment.status == "paid")
+        )
+        if paid_res.scalar_one_or_none() is None:
+            raise PaymentRequiredError(
+                detail="Customer payment must be secured in escrow before heading to the job.",
+                context={"booking_id": str(booking_id)},
+            )
+
         booking.status = "en_route"
+        booking.en_route_at = datetime.now(UTC)
         try:
             await self._db.commit()
         except IntegrityError as exc:
@@ -1348,6 +1498,27 @@ class BookingService:
             ) from exc
         await self._db.refresh(booking)
 
+        if latitude is not None and longitude is not None and self._tracking_lifecycle is not None:
+            try:
+                await self._tracking_lifecycle.on_booking_entered_en_route(
+                    booking.id,
+                    latitude=latitude,
+                    longitude=longitude,
+                )
+            except Exception as exc:
+                logger.warning(
+                    "booking_tracking_seed_failed",
+                    booking_id=str(booking.id),
+                    error=str(exc),
+                )
+
+        await self._notify_customer_status_event(
+            booking,
+            event_type="booking.en_route",
+            title="Helper Is On The Way",
+            body=f"Your helper is heading over for your {booking.category.name} booking.",
+        )
+
         logger.info("booking_en_route", booking_id=str(booking.id), helper_id=str(helper_id))
         return self._to_booking_response(booking)
 
@@ -1355,6 +1526,9 @@ class BookingService:
         self,
         booking_id: uuid.UUID,
         helper_id: uuid.UUID,
+        *,
+        latitude: float | None = None,
+        longitude: float | None = None,
     ) -> BookingResponse:
         """Transition an en_route booking to in_progress (helper arrived & started job)."""
         await self._get_user(helper_id, required_role="helper")
@@ -1367,6 +1541,8 @@ class BookingService:
             )
         self._assert_transition(booking, "in_progress")
         booking.status = "in_progress"
+        booking.started_at = datetime.now(UTC)
+        booking.stale_in_progress_nudge_sent_at = None
         await self._db.commit()
         await self._db.refresh(booking)
 
@@ -1380,49 +1556,367 @@ class BookingService:
                     error=str(exc),
                 )
 
-        logger.info("booking_started", booking_id=str(booking.id), helper_id=str(helper_id))
+        await self._notify_customer_status_event(
+            booking,
+            event_type="booking.started",
+            title="Work Has Started",
+            body=f"Your helper has arrived and started your {booking.category.name} job.",
+        )
+
+        logger.info(
+            "booking_started",
+            booking_id=str(booking.id),
+            helper_id=str(helper_id),
+            arrival_coords_supplied=latitude is not None and longitude is not None,
+        )
         return self._to_booking_response(booking)
 
-    async def complete_booking(
+    async def mark_done(
         self,
         booking_id: uuid.UUID,
         helper_id: uuid.UUID,
     ) -> BookingResponse:
-        """Transition an in_progress booking to completed and increment helper job count."""
+        """Mark work finished (in_progress -> awaiting_confirmation), freeing the helper."""
         await self._get_user(helper_id, required_role="helper")
         booking = await self._get_booking(booking_id, for_update=True)
 
         if booking.helper_id != helper_id:
             raise ForbiddenError(
-                detail="Only the assigned helper can complete this booking.",
+                detail="Only the assigned helper can mark this booking done.",
                 context={"booking_id": str(booking_id), "helper_id": str(helper_id)},
+            )
+        self._assert_transition(booking, "awaiting_confirmation")
+
+        paid_res = await self._db.execute(
+            select(Payment.id).where(Payment.booking_id == booking.id, Payment.status == "paid")
+        )
+        if paid_res.scalar_one_or_none() is None:
+            raise PaymentRequiredError(context={"booking_id": str(booking_id)})
+
+        booking.status = "awaiting_confirmation"
+        booking.helper_completed_at = datetime.now(UTC)
+        await self._db.commit()
+        await self._db.refresh(booking)
+
+        await self._notify_customer_status_event(
+            booking,
+            event_type="booking.awaiting_confirmation",
+            title="Confirm Job Completion",
+            body=(
+                f"Your helper marked {booking.category.name} as done. Confirm to release payment "
+                "or report an issue within 12 hours."
+            ),
+        )
+
+        logger.info(
+            "booking_marked_done",
+            booking_id=str(booking.id),
+            helper_id=str(helper_id),
+        )
+        return self._to_booking_response(booking)
+
+    async def confirm_completion(
+        self,
+        booking_id: uuid.UUID,
+        customer_id: uuid.UUID,
+    ) -> BookingResponse:
+        """Customer confirms finished job (awaiting_confirmation -> completed) and pays out."""
+        await self._get_active_user(customer_id, required_role="customer")
+        booking = await self._get_booking(booking_id, for_update=True)
+
+        if booking.customer_id != customer_id:
+            raise ForbiddenError(
+                detail="Only the booking customer can confirm completion.",
+                context={"booking_id": str(booking_id), "user_id": str(customer_id)},
             )
         self._assert_transition(booking, "completed")
 
         paid_res = await self._db.execute(
-            select(Payment).where(Payment.booking_id == booking.id, Payment.status == "paid")
+            select(Payment.id).where(Payment.booking_id == booking.id, Payment.status == "paid")
         )
         if paid_res.scalar_one_or_none() is None:
             raise PaymentRequiredError(context={"booking_id": str(booking_id)})
 
         booking.status = "completed"
         booking.completed_at = datetime.now(UTC)
+        booking.auto_confirmed = False
 
-        profile_result = await self._db.execute(
-            select(HelperProfile).where(HelperProfile.user_id == helper_id)
-        )
-        profile = profile_result.scalar_one_or_none()
-        if profile is not None:
-            profile.completed_jobs_count += 1
+        if booking.helper_id is not None:
+            profile_result = await self._db.execute(
+                select(HelperProfile).where(HelperProfile.user_id == booking.helper_id)
+            )
+            profile = profile_result.scalar_one_or_none()
+            if profile is not None:
+                profile.completed_jobs_count += 1
 
         await self._db.commit()
         if self._payment_service is not None:
             await self._payment_service.trigger_booking_payout(booking)
         await self._db.refresh(booking)
-        await self._notify_customer_booking_completed(booking)
 
-        logger.info("booking_completed", booking_id=str(booking.id), helper_id=str(helper_id))
+        await self._notify_customer_booking_completed(booking)
+        if booking.helper_id is not None:
+            await self._notify_user_event(
+                user_id=booking.helper_id,
+                booking_id=booking.id,
+                event_type="payout.released",
+                title="Payment Released!",
+                body=(
+                    f"Customer confirmed your {booking.category.name} job. "
+                    "Your 90% payout has been initiated to your bank account."
+                ),
+            )
+
+        logger.info(
+            "booking_completion_confirmed",
+            booking_id=str(booking.id),
+            customer_id=str(customer_id),
+            helper_id=str(booking.helper_id),
+        )
         return self._to_booking_response(booking)
+
+    async def no_show_rematch(
+        self,
+        booking_id: uuid.UUID,
+        customer_id: uuid.UUID,
+    ) -> BookingResponse:
+        """Penalty-free customer rematch when helper fails to go en_route past grace window."""
+        await self._get_active_user(customer_id, required_role="customer")
+        booking = await self._get_booking(booking_id, for_update=True)
+
+        if booking.customer_id != customer_id:
+            raise ForbiddenError(
+                detail="Only the booking owner can request a no-show rematch.",
+                context={"booking_id": str(booking_id), "user_id": str(customer_id)},
+            )
+        if booking.status != "accepted" or booking.helper_id is None:
+            raise BookingStateError(
+                detail=(
+                    "No-show rematch is only available while a booking is 'accepted' "
+                    f"(current: '{booking.status}')."
+                ),
+                context={"booking_id": str(booking_id), "current": booking.status},
+            )
+
+        paid_res = await self._db.execute(
+            select(Payment).where(Payment.booking_id == booking.id, Payment.status == "paid")
+        )
+        paid_payment = paid_res.scalar_one_or_none()
+
+        now = datetime.now(UTC)
+        paid_at = (
+            ensure_utc(paid_payment.paid_at)
+            if paid_payment is not None and paid_payment.paid_at is not None
+            else None
+        )
+        if booking.scheduled_at is not None:
+            anchor = ensure_utc(booking.scheduled_at)
+            if paid_at is not None and paid_at > anchor:
+                anchor = paid_at
+        else:
+            fallback_anchor = booking.accepted_at or booking.created_at
+            anchor = paid_at if paid_at is not None else ensure_utc(fallback_anchor)
+
+        eligible_at = anchor + timedelta(minutes=self._no_show_grace_minutes)
+        if now < eligible_at:
+            raise NoShowGraceNotElapsedError(
+                context={
+                    "booking_id": str(booking_id),
+                    "eligible_at": eligible_at.isoformat(),
+                }
+            )
+
+        absent_helper_id = booking.helper_id
+        for offer in booking.offers:
+            if offer.helper_id == absent_helper_id:
+                offer.status = "no_show"
+                offer.responded_at = now
+                break
+
+        self._assert_transition(booking, "requested")
+        booking.status = "requested"
+        booking.helper_id = None
+        booking.accepted_at = None
+        booking.stale_accepted_nudge_sent_at = None
+        # Carry escrow over price-locked if paid; otherwise clear agreed_price.
+        if paid_payment is None:
+            booking.agreed_price = None
+
+        await self._db.commit()
+        await self._db.refresh(booking)
+
+        await self._notify_user_event(
+            user_id=absent_helper_id,
+            booking_id=booking.id,
+            event_type="booking.cancelled",
+            title="Booking Reassigned (No-Show)",
+            body=(
+                f"You did not mark en route in time for the {booking.category.name} booking, "
+                "so it has been reopened for another helper."
+            ),
+        )
+        await self._notify_customer_status_event(
+            booking,
+            event_type="booking.rematched",
+            title="Ready to Match a New Helper",
+            body=(
+                "Your previous helper was removed for no-show. "
+                + (
+                    "Your escrow payment is safe and carried over at the same price."
+                    if paid_payment is not None
+                    else "You can match a new helper right away."
+                )
+            ),
+        )
+
+        logger.info(
+            "booking_no_show_rematch",
+            booking_id=str(booking.id),
+            customer_id=str(customer_id),
+            absent_helper_id=str(absent_helper_id),
+            escrow_carried_over=paid_payment is not None,
+        )
+        return self._to_booking_response(booking)
+
+    async def open_dispute(
+        self,
+        booking_id: uuid.UUID,
+        actor_id: uuid.UUID,
+        payload: OpenDisputeRequest,
+    ) -> BookingDisputeResponse:
+        """Open a formal dispute on an in_progress or awaiting_confirmation booking."""
+        await self._get_active_user(actor_id)
+        booking = await self._get_booking(booking_id, for_update=True)
+
+        if actor_id not in {booking.customer_id, booking.helper_id}:
+            raise ForbiddenError(
+                detail="Only the booking customer or assigned helper can open a dispute.",
+                context={"booking_id": str(booking_id), "user_id": str(actor_id)},
+            )
+        self._assert_transition(booking, "disputed")
+
+        existing_res = await self._db.execute(
+            select(BookingDispute).where(BookingDispute.booking_id == booking.id)
+        )
+        if existing_res.scalar_one_or_none() is not None:
+            raise DisputeAlreadyExistsError(context={"booking_id": str(booking_id)})
+
+        booking.status = "disputed"
+        dispute = BookingDispute(
+            booking_id=booking.id,
+            opened_by=actor_id,
+            reason=payload.reason,
+            details=payload.details,
+            evidence_photo_keys=[],
+            status="open",
+        )
+        self._db.add(dispute)
+        await self._db.commit()
+        await self._db.refresh(dispute)
+
+        counterparty_id = (
+            booking.helper_id if actor_id == booking.customer_id else booking.customer_id
+        )
+        if counterparty_id is not None:
+            await self._notify_user_event(
+                user_id=counterparty_id,
+                booking_id=booking.id,
+                event_type="dispute.opened",
+                title="Booking Under Dispute",
+                body=(
+                    f"A dispute was opened for the {booking.category.name} booking "
+                    f"({payload.reason}). Escrow funds are held while support reviews."
+                ),
+            )
+
+        logger.info(
+            "booking_dispute_opened",
+            dispute_id=str(dispute.id),
+            booking_id=str(booking.id),
+            opened_by=str(actor_id),
+            reason=payload.reason,
+        )
+        return await self._to_dispute_response(dispute)
+
+    async def upload_dispute_evidence(
+        self,
+        booking_id: uuid.UUID,
+        actor_id: uuid.UUID,
+        file: AsyncReadableFile,
+    ) -> BookingDisputeResponse:
+        """Attach an evidence photo (JPEG/PNG/WebP, max 5 MiB, max 4 photos) to an open dispute."""
+        await self._get_active_user(actor_id)
+        if self._storage is None:
+            raise StorageError(detail="Object storage is not configured for dispute evidence.")
+
+        res = await self._db.execute(
+            select(BookingDispute).where(BookingDispute.booking_id == booking_id).with_for_update()
+        )
+        dispute = res.scalar_one_or_none()
+        if dispute is None:
+            raise DisputeNotFoundError(context={"booking_id": str(booking_id)})
+        if dispute.opened_by != actor_id:
+            raise ForbiddenError(
+                detail="Only the user who opened this dispute can upload evidence.",
+                context={"booking_id": str(booking_id), "user_id": str(actor_id)},
+            )
+        if dispute.status != "open":
+            raise BookingStateError(
+                detail="Evidence can only be added while the dispute is open.",
+                context={"dispute_id": str(dispute.id), "status": dispute.status},
+            )
+        if len(dispute.evidence_photo_keys) >= MAX_DISPUTE_EVIDENCE_PHOTOS:
+            raise BookingStateError(
+                detail=f"At most {MAX_DISPUTE_EVIDENCE_PHOTOS} evidence photos may be attached.",
+                context={"dispute_id": str(dispute.id)},
+            )
+
+        validated = await validate_image_upload(file, max_bytes=MAX_DISPUTE_PHOTO_BYTES)
+        key = f"dispute-evidence/{booking_id}/{uuid.uuid4()}.{validated.extension}"
+        await self._storage.upload(
+            key,
+            validated.data,
+            content_type=validated.content_type,
+        )
+        dispute.evidence_photo_keys = [*dispute.evidence_photo_keys, key]
+        await self._db.commit()
+        await self._db.refresh(dispute)
+
+        logger.info(
+            "booking_dispute_evidence_uploaded",
+            dispute_id=str(dispute.id),
+            booking_id=str(booking_id),
+            evidence_count=len(dispute.evidence_photo_keys),
+        )
+        return await self._to_dispute_response(dispute)
+
+    async def get_booking_dispute(
+        self,
+        booking_id: uuid.UUID,
+        actor_id: uuid.UUID,
+    ) -> BookingDisputeResponse:
+        """Fetch the dispute record for a booking (customer, assigned helper, or admin)."""
+        actor = await self._get_user(actor_id)
+        booking = await self._get_booking(booking_id)
+
+        is_authorized = (
+            actor.role == "admin"
+            or actor_id == booking.customer_id
+            or actor_id == booking.helper_id
+        )
+        if not is_authorized:
+            raise ForbiddenError(
+                detail="You do not have access to this booking's dispute.",
+                context={"booking_id": str(booking_id), "user_id": str(actor_id)},
+            )
+
+        res = await self._db.execute(
+            select(BookingDispute).where(BookingDispute.booking_id == booking.id)
+        )
+        dispute = res.scalar_one_or_none()
+        if dispute is None:
+            raise DisputeNotFoundError(context={"booking_id": str(booking_id)})
+        return await self._to_dispute_response(dispute)
 
     async def cancel_booking(
         self,
@@ -1455,6 +1949,24 @@ class BookingService:
         if self._payment_service is not None:
             await self._payment_service.refund_booking_payment_if_paid(booking.id)
         await self._db.refresh(booking)
+
+        counterparty_id = (
+            booking.helper_id if actor_id == booking.customer_id else booking.customer_id
+        )
+        if counterparty_id is not None:
+            reason_suffix = (
+                f" Reason: {booking.cancellation_reason}" if booking.cancellation_reason else ""
+            )
+            await self._notify_user_event(
+                user_id=counterparty_id,
+                booking_id=booking.id,
+                event_type="booking.cancelled",
+                title="Booking Cancelled",
+                body=(
+                    f"The {booking.category.name} booking near {booking.address} "
+                    f"was cancelled.{reason_suffix}"
+                ),
+            )
 
         logger.info(
             "booking_cancelled",
@@ -1507,10 +2019,17 @@ class BookingService:
         booking.max_price = price.maximum
 
         if previous_status in ("matched", "accepted"):
+            paid_res = await self._db.execute(
+                select(Payment.id).where(Payment.booking_id == booking.id, Payment.status == "paid")
+            )
+            is_paid = paid_res.scalar_one_or_none() is not None
             self._assert_transition(booking, "requested")
             booking.status = "requested"
             booking.helper_id = None
-            booking.agreed_price = None
+            booking.accepted_at = None
+            booking.stale_accepted_nudge_sent_at = None
+            if not is_paid:
+                booking.agreed_price = None
             # Offers are bound to the previous slot; clear so helpers can be re-matched cleanly.
             booking.offers.clear()
 
