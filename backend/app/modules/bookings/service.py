@@ -1466,6 +1466,7 @@ class BookingService:
         *,
         latitude: float | None = None,
         longitude: float | None = None,
+        accuracy_m: float | None = None,
     ) -> BookingResponse:
         """Transition an escrow-funded accepted booking to en_route."""
         await self._get_user(helper_id, required_role="helper")
@@ -1476,6 +1477,35 @@ class BookingService:
                 detail="Only the assigned helper can update this booking.",
                 context={"booking_id": str(booking_id), "helper_id": str(helper_id)},
             )
+
+        if booking.status == "en_route":
+            if (
+                latitude is not None
+                and longitude is not None
+                and self._tracking_lifecycle is not None
+            ):
+                try:
+                    await self._tracking_lifecycle.on_booking_entered_en_route(
+                        booking.id,
+                        latitude=latitude,
+                        longitude=longitude,
+                        accuracy_m=accuracy_m,
+                        dest_latitude=booking.latitude,
+                        dest_longitude=booking.longitude,
+                    )
+                except Exception as exc:
+                    logger.warning(
+                        "booking_tracking_seed_failed",
+                        booking_id=str(booking.id),
+                        error=str(exc),
+                    )
+            logger.info(
+                "booking_en_route_idempotent",
+                booking_id=str(booking.id),
+                helper_id=str(helper_id),
+            )
+            return self._to_booking_response(booking)
+
         self._assert_transition(booking, "en_route")
 
         paid_res = await self._db.execute(
@@ -1504,6 +1534,9 @@ class BookingService:
                     booking.id,
                     latitude=latitude,
                     longitude=longitude,
+                    accuracy_m=accuracy_m,
+                    dest_latitude=booking.latitude,
+                    dest_longitude=booking.longitude,
                 )
             except Exception as exc:
                 logger.warning(

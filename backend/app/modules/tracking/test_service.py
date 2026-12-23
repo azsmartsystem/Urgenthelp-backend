@@ -544,6 +544,9 @@ async def test_booking_service_start_booking_invokes_tracking_hook_and_isolates_
             *,
             latitude: float,
             longitude: float,
+            accuracy_m: float | None = None,
+            dest_latitude: float | None = None,
+            dest_longitude: float | None = None,
         ) -> None:
             raise RuntimeError("Redis connection lost")
 
@@ -573,3 +576,155 @@ async def test_booking_service_start_booking_invokes_tracking_hook_and_isolates_
     resp_2 = await booking_service_2.start_booking(booking_2.id, helper_id)
     assert resp_2.status == "in_progress"
     db_2.commit.assert_awaited_once()
+
+
+# ─── Accuracy Passthrough, Coarse Filter, Proximity & Initial Route Seed ──────
+
+
+@pytest.mark.asyncio
+async def test_handle_gps_ping_persists_accuracy_filters_coarse_outliers_and_sets_nearby() -> None:
+    redis = fakeredis.aioredis.FakeRedis(decode_responses=True)
+    manager = TrackingManager()
+    nearby_route = RouteResult(
+        distance_meters=54.0,
+        duration_seconds=8.0,
+        geometry=[(8.5321, 12.0123), (8.5326, 12.0124)],
+        is_fallback=False,
+    )
+    provider = MockRoutingProvider(default_route=nearby_route)
+    routing = RoutingService(provider=provider, redis_client=None)
+    service = TrackingService(
+        db=None,
+        redis_client=redis,
+        manager=manager,
+        routing_service=routing,
+    )
+    booking_id = uuid.uuid4()
+    helper_id = uuid.uuid4()
+    t0 = datetime(2026, 12, 23, 11, 0, 0, tzinfo=UTC)
+
+    # 1. Accurate first ping persists accuracy_m and sets is_nearby=True (54m <= 75m)
+    mono_1, refreshed_1 = await service.handle_gps_ping(
+        booking_id=booking_id,
+        user_id=helper_id,
+        role="helper",
+        frame=WsGpsPingFrame(
+            type="gps_ping",
+            latitude=12.0123,
+            longitude=8.5321,
+            accuracy_m=12.0,
+        ),
+        dest_latitude=12.0124,
+        dest_longitude=8.5326,
+        last_ping_monotonic=None,
+        now_monotonic=100.0,
+        now_utc=t0,
+    )
+    assert refreshed_1 is True
+    loc_event, route_event = await service.get_initial_snapshot(booking_id)
+    assert loc_event is not None and loc_event.accuracy_m == 12.0
+    assert route_event is not None and route_event.is_nearby is True
+
+    # 2. Coarse outlier (accuracy_m=250.0) within 30s of accurate ping is ignored
+    mono_2, refreshed_2 = await service.handle_gps_ping(
+        booking_id=booking_id,
+        user_id=helper_id,
+        role="helper",
+        frame=WsGpsPingFrame(
+            type="gps_ping",
+            latitude=12.0200,
+            longitude=8.5400,
+            accuracy_m=250.0,
+        ),
+        dest_latitude=12.0124,
+        dest_longitude=8.5326,
+        last_ping_monotonic=mono_1,
+        now_monotonic=110.0,
+        now_utc=t0 + timedelta(seconds=10),
+    )
+    assert mono_2 == 110.0
+    assert refreshed_2 is False
+    kept_loc, _ = await service.get_initial_snapshot(booking_id)
+    assert kept_loc is not None
+    assert kept_loc.latitude == 12.0123
+    assert kept_loc.accuracy_m == 12.0
+
+    # 3. Once prior fix is >= 30s old, even a coarse fix is accepted so map never freezes
+    _, _ = await service.handle_gps_ping(
+        booking_id=booking_id,
+        user_id=helper_id,
+        role="helper",
+        frame=WsGpsPingFrame(
+            type="gps_ping",
+            latitude=12.0130,
+            longitude=8.5330,
+            accuracy_m=220.0,
+        ),
+        dest_latitude=12.0124,
+        dest_longitude=8.5326,
+        last_ping_monotonic=mono_2,
+        now_monotonic=145.0,
+        now_utc=t0 + timedelta(seconds=45),
+    )
+    updated_loc, _ = await service.get_initial_snapshot(booking_id)
+    assert updated_loc is not None
+    assert updated_loc.latitude == 12.0130
+    assert updated_loc.accuracy_m == 220.0
+
+
+@pytest.mark.asyncio
+async def test_en_route_hook_seeds_location_with_accuracy_and_initial_route() -> None:
+    redis = fakeredis.aioredis.FakeRedis(decode_responses=True)
+    manager = TrackingManager()
+    provider = MockRoutingProvider(
+        default_route=RouteResult(
+            distance_meters=60.0,
+            duration_seconds=9.0,
+            geometry=[(8.5321, 12.0123), (8.5326, 12.0124)],
+            is_fallback=False,
+        )
+    )
+    routing = RoutingService(provider=provider, redis_client=None)
+    hook = RedisTrackingLifecycleHook(
+        redis_client=redis,
+        manager=manager,
+        routing_service=routing,
+    )
+    booking_id = uuid.uuid4()
+
+    await hook.on_booking_entered_en_route(
+        booking_id,
+        latitude=12.0123,
+        longitude=8.5321,
+        accuracy_m=18.5,
+        dest_latitude=12.0124,
+        dest_longitude=8.5326,
+    )
+
+    cached_loc = await manager.get_location(booking_id, redis_client=redis)
+    cached_route = await manager.get_route(booking_id, redis_client=redis)
+    assert cached_loc is not None
+    assert cached_loc.accuracy_m == 18.5
+    assert cached_route is not None
+    assert cached_route.distance_meters == 60.0
+    assert cached_route.is_nearby is True
+
+    # Routing failure during initial seed must NOT prevent location seeding
+    failing_routing = RoutingService(provider=MockRoutingProvider(should_fail=True))
+    failing_routing.get_route = AsyncMock(side_effect=RuntimeError("routing boom"))  # type: ignore[method-assign]
+    booking_id_2 = uuid.uuid4()
+    resilient_hook = RedisTrackingLifecycleHook(
+        redis_client=redis,
+        manager=manager,
+        routing_service=failing_routing,
+    )
+    await resilient_hook.on_booking_entered_en_route(
+        booking_id_2,
+        latitude=12.0123,
+        longitude=8.5321,
+        accuracy_m=20.0,
+        dest_latitude=12.0124,
+        dest_longitude=8.5326,
+    )
+    assert await manager.get_location(booking_id_2, redis_client=redis) is not None
+    assert await manager.get_route(booking_id_2, redis_client=redis) is None

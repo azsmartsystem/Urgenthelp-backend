@@ -218,6 +218,12 @@ class BookingLocationUpdateRequest(AppBaseModel):
 
     latitude: float = Field(ge=-90.0, le=90.0)
     longitude: float = Field(ge=-180.0, le=180.0)
+    accuracy_m: float | None = Field(
+        default=None,
+        ge=0.0,
+        allow_inf_nan=False,
+        description="Optional GPS accuracy radius in meters.",
+    )
 
     @model_validator(mode="after")
     def validate_coordinates(self) -> Self:

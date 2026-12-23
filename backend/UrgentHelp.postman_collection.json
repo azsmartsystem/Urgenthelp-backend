@@ -1734,7 +1734,7 @@
                 }
               ]
             },
-            "description": "Mark booking as en_route (accepted -> en_route), optionally seeding GPS coordinates.",
+            "description": "Mark booking as en_route (accepted -> en_route), optionally seeding GPS coordinates.\n\nIdempotent when the assigned helper calls this on a booking already in ``en_route``:\nreturns 200 without duplicating notifications and refreshes seeded GPS/route if provided.",
             "body": {
               "mode": "raw",
               "raw": "{\n  \"latitude\": 6.4474,\n  \"longitude\": 3.4723\n}",

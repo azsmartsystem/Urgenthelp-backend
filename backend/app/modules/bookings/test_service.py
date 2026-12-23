@@ -738,7 +738,12 @@ async def test_en_route_start_and_complete_lifecycle_increments_completed_jobs()
     assert res.status == "en_route"
     assert res.en_route_at is not None
     tracking_hook.on_booking_entered_en_route.assert_awaited_once_with(
-        booking.id, latitude=6.4474, longitude=3.4723
+        booking.id,
+        latitude=6.4474,
+        longitude=3.4723,
+        accuracy_m=None,
+        dest_latitude=booking.latitude,
+        dest_longitude=booking.longitude,
     )
 
     # en_route -> in_progress
@@ -2023,3 +2028,54 @@ def test_location_update_request_rejects_null_island() -> None:
         BookingLocationUpdateRequest(latitude=0.0, longitude=0.0)
     ok = BookingLocationUpdateRequest(latitude=6.4474, longitude=3.4723)
     assert ok.latitude == 6.4474
+
+
+@pytest.mark.asyncio
+async def test_mark_en_route_is_idempotent_when_already_en_route_and_rejects_other_states() -> None:
+    customer = _make_user(role="customer")
+    helper = _make_user(role="helper")
+    cat = _make_category()
+    original_en_route_at = datetime(2026, 12, 23, 10, 0, 0, tzinfo=UTC)
+    booking = _make_booking(customer, cat, status="en_route", helper_id=helper.id)
+    booking.en_route_at = original_en_route_at
+
+    service_db = AsyncMock()
+    service_db.execute = AsyncMock(side_effect=[_scalar_result(helper), _scalar_result(booking)])
+    tracking_hook = AsyncMock()
+    push_provider = MockPushProvider()
+
+    res = await BookingService(
+        db=service_db,
+        push_provider=push_provider,
+        tracking_lifecycle=tracking_hook,
+    ).mark_en_route(
+        booking.id,
+        helper.id,
+        latitude=12.0123,
+        longitude=8.5321,
+        accuracy_m=15.0,
+    )
+    assert res.status == "en_route"
+    assert res.en_route_at == original_en_route_at
+    service_db.commit.assert_not_awaited()
+    assert push_provider.sent_pushes == []
+    tracking_hook.on_booking_entered_en_route.assert_awaited_once_with(
+        booking.id,
+        latitude=12.0123,
+        longitude=8.5321,
+        accuracy_m=15.0,
+        dest_latitude=booking.latitude,
+        dest_longitude=booking.longitude,
+    )
+
+    # Other invalid states (e.g. in_progress -> en_route) still raise BookingStateError
+    in_progress = _make_booking(customer, cat, status="in_progress", helper_id=helper.id)
+    db_invalid = AsyncMock()
+    db_invalid.execute = AsyncMock(
+        side_effect=[_scalar_result(helper), _scalar_result(in_progress)]
+    )
+    with pytest.raises(BookingStateError):
+        await BookingService(
+            db=db_invalid,
+            push_provider=MockPushProvider(),
+        ).mark_en_route(in_progress.id, helper.id)

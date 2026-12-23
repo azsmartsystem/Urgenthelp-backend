@@ -8,6 +8,7 @@ from typing import Annotated, Literal
 import redis.asyncio as aioredis
 from app.core.config import Settings, get_settings
 from app.core.exceptions import InvalidTokenError
+from app.core.routing import get_routing_service
 from app.core.security import TokenPayload, get_current_user
 from app.core.storage import StorageBackend, get_storage_backend
 from app.db.redis import get_redis
@@ -103,6 +104,7 @@ def _get_service(
         tracking_lifecycle=RedisTrackingLifecycleHook(
             redis_client=redis_client,
             manager=tracking_manager,
+            routing_service=get_routing_service(settings=settings, redis_client=redis_client),
         ),
         notification_service=notification_service,
         storage_backend=storage_backend,
@@ -389,12 +391,17 @@ async def mark_booking_en_route(
     service: Annotated[BookingService, Depends(_get_service)],
     payload: BookingLocationUpdateRequest | None = None,
 ) -> BookingResponse:
-    """Mark booking as en_route (accepted -> en_route), optionally seeding GPS coordinates."""
+    """Mark booking as en_route (accepted -> en_route), optionally seeding GPS coordinates.
+
+    Idempotent when the assigned helper calls this on a booking already in ``en_route``:
+    returns 200 without duplicating notifications and refreshes seeded GPS/route if provided.
+    """
     return await service.mark_en_route(
         booking_id=booking_id,
         helper_id=_parse_user_id(current_user),
         latitude=payload.latitude if payload is not None else None,
         longitude=payload.longitude if payload is not None else None,
+        accuracy_m=payload.accuracy_m if payload is not None else None,
     )
 
 

@@ -8,6 +8,7 @@ from app.schemas.base import AppBaseModel
 from pydantic import ConfigDict, Field, Strict, model_validator
 
 TrackingRole = Literal["customer", "helper"]
+ARRIVAL_PROXIMITY_METERS: float = 75.0
 
 
 class TrackingWsTicketResponse(AppBaseModel):
@@ -81,6 +82,7 @@ class WsLocationUpdateEvent(AppBaseModel):
     longitude: float = Field(ge=-180.0, le=180.0)
     heading: float | None = None
     speed_mps: float | None = None
+    accuracy_m: float | None = Field(default=None, ge=0.0, allow_inf_nan=False)
     updated_at: Annotated[datetime, Strict(False)]
 
 
@@ -93,6 +95,7 @@ class WsRouteUpdateEvent(AppBaseModel):
     distance_meters: float = Field(ge=0.0)
     duration_seconds: float = Field(ge=0.0)
     is_fallback: bool = False
+    is_nearby: bool = False
     refreshed_at: Annotated[datetime, Strict(False)]
 
 
@@ -128,6 +131,7 @@ class CachedLocationState(AppBaseModel):
     longitude: float = Field(ge=-180.0, le=180.0)
     heading: float | None = None
     speed_mps: float | None = None
+    accuracy_m: float | None = Field(default=None, ge=0.0, allow_inf_nan=False)
     updated_at: Annotated[datetime, Strict(False)]
 
     def to_event(self, booking_id: uuid.UUID) -> WsLocationUpdateEvent:
@@ -138,6 +142,7 @@ class CachedLocationState(AppBaseModel):
             longitude=self.longitude,
             heading=self.heading,
             speed_mps=self.speed_mps,
+            accuracy_m=self.accuracy_m,
             updated_at=self.updated_at,
         )
 
@@ -149,6 +154,7 @@ class CachedRouteState(AppBaseModel):
     distance_meters: float = Field(ge=0.0)
     duration_seconds: float = Field(ge=0.0)
     is_fallback: bool = False
+    is_nearby: bool = False
     refreshed_at: Annotated[datetime, Strict(False)]
 
     def to_event(self, booking_id: uuid.UUID) -> WsRouteUpdateEvent:
@@ -159,5 +165,6 @@ class CachedRouteState(AppBaseModel):
             distance_meters=self.distance_meters,
             duration_seconds=self.duration_seconds,
             is_fallback=self.is_fallback,
+            is_nearby=self.is_nearby,
             refreshed_at=self.refreshed_at,
         )

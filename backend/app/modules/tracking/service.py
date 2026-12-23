@@ -27,6 +27,7 @@ from app.core.routing import RoutingService
 from app.modules.bookings.model import Booking
 from app.modules.tracking.manager import TrackingManager
 from app.modules.tracking.schemas import (
+    ARRIVAL_PROXIMITY_METERS,
     CachedLocationState,
     CachedRouteState,
     TrackingRole,
@@ -46,6 +47,8 @@ WS_TICKET_TTL_SECONDS: int = 30
 GPS_PING_MIN_INTERVAL_SECONDS: float = 2.0
 ROUTE_REFRESH_INTERVAL_SECONDS: float = 30.0
 OFF_ROUTE_THRESHOLD_METERS: float = 50.0
+MAX_ACCEPTED_ACCURACY_METERS: float = 150.0
+ACCURACY_DEGRADATION_WINDOW_SECONDS: float = 30.0
 _METERS_PER_DEGREE_LAT: float = 111_320.0
 
 
@@ -110,8 +113,11 @@ class TrackingLifecycleHook(Protocol):
         *,
         latitude: float,
         longitude: float,
+        accuracy_m: float | None = None,
+        dest_latitude: float | None = None,
+        dest_longitude: float | None = None,
     ) -> None:
-        """Seed Redis location snapshot and broadcast initial helper position."""
+        """Seed Redis location/route snapshot and broadcast initial helper position."""
         ...
 
     async def on_booking_left_en_route(
@@ -153,9 +159,11 @@ class RedisTrackingLifecycleHook:
         *,
         redis_client: aioredis.Redis,
         manager: TrackingManager,
+        routing_service: RoutingService | None = None,
     ) -> None:
         self._redis = redis_client
         self._manager = manager
+        self._routing = routing_service
 
     async def on_booking_entered_en_route(
         self,
@@ -163,12 +171,17 @@ class RedisTrackingLifecycleHook:
         *,
         latitude: float,
         longitude: float,
+        accuracy_m: float | None = None,
+        dest_latitude: float | None = None,
+        dest_longitude: float | None = None,
     ) -> None:
-        """Seed Redis location snapshot and broadcast initial helper coordinates."""
+        """Seed Redis location (and initial route when available) on ``en_route`` entry."""
+        now_utc = datetime.now(UTC)
         state = CachedLocationState(
             latitude=latitude,
             longitude=longitude,
-            updated_at=datetime.now(UTC),
+            accuracy_m=accuracy_m,
+            updated_at=now_utc,
         )
         await self._manager.set_location(booking_id, state, redis_client=self._redis)
         await self._manager.publish_event(
@@ -176,6 +189,36 @@ class RedisTrackingLifecycleHook:
             state.to_event(booking_id),
             redis_client=self._redis,
         )
+
+        if self._routing is not None and dest_latitude is not None and dest_longitude is not None:
+            try:
+                route_result = await self._routing.get_route(
+                    origin_lat=latitude,
+                    origin_lng=longitude,
+                    dest_lat=dest_latitude,
+                    dest_lng=dest_longitude,
+                )
+                route_state = CachedRouteState(
+                    geometry=route_result.geometry,
+                    distance_meters=route_result.distance_meters,
+                    duration_seconds=route_result.duration_seconds,
+                    is_fallback=route_result.is_fallback,
+                    is_nearby=route_result.distance_meters <= ARRIVAL_PROXIMITY_METERS,
+                    refreshed_at=now_utc,
+                )
+                await self._manager.set_route(booking_id, route_state, redis_client=self._redis)
+                await self._manager.publish_event(
+                    booking_id,
+                    route_state.to_event(booking_id),
+                    redis_client=self._redis,
+                )
+            except Exception as exc:
+                logger.warning(
+                    "tracking_initial_route_seed_failed",
+                    booking_id=str(booking_id),
+                    error=str(exc),
+                )
+
         logger.info(
             "tracking_seeded_on_en_route",
             booking_id=str(booking_id),
@@ -360,11 +403,31 @@ class TrackingService:
 
         current_utc = _ensure_utc(now_utc) if now_utc is not None else datetime.now(UTC)
 
+        prev_location = await self._manager.get_location(booking_id, redis_client=self._redis)
+        if (
+            prev_location is not None
+            and frame.accuracy_m is not None
+            and frame.accuracy_m > MAX_ACCEPTED_ACCURACY_METERS
+        ):
+            prev_age = (current_utc - _ensure_utc(prev_location.updated_at)).total_seconds()
+            if prev_age < ACCURACY_DEGRADATION_WINDOW_SECONDS and (
+                prev_location.accuracy_m is None
+                or prev_location.accuracy_m <= MAX_ACCEPTED_ACCURACY_METERS
+            ):
+                logger.info(
+                    "tracking_coarse_ping_ignored",
+                    booking_id=str(booking_id),
+                    accuracy_m=frame.accuracy_m,
+                    prev_accuracy_m=prev_location.accuracy_m,
+                )
+                return current_mono, False
+
         location_state = CachedLocationState(
             latitude=frame.latitude,
             longitude=frame.longitude,
             heading=frame.heading,
             speed_mps=frame.speed_mps,
+            accuracy_m=frame.accuracy_m,
             updated_at=current_utc,
         )
         await self._manager.set_location(booking_id, location_state, redis_client=self._redis)
@@ -411,6 +474,7 @@ class TrackingService:
                 distance_meters=route_result.distance_meters,
                 duration_seconds=route_result.duration_seconds,
                 is_fallback=route_result.is_fallback,
+                is_nearby=route_result.distance_meters <= ARRIVAL_PROXIMITY_METERS,
                 refreshed_at=current_utc,
             )
             await self._manager.set_route(booking_id, new_route, redis_client=self._redis)

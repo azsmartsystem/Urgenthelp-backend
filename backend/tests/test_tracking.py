@@ -487,11 +487,14 @@ async def test_live_gps_ping_fanout_echo_suppression_validation_and_keepalive(
         assert cust_loc["type"] == "location_update"
         assert cust_loc["latitude"] == 6.5244
         assert cust_loc["longitude"] == 3.3792
+        assert cust_loc["accuracy_m"] == 5.0
 
         assert cust_route["type"] == "route_update"
         assert helper_route["type"] == "route_update"
         assert cust_route["distance_meters"] == helper_route["distance_meters"] == 1450.0
         assert cust_route["duration_seconds"] == helper_route["duration_seconds"] == 310.0
+        assert cust_route["is_nearby"] is False
+        assert helper_route["is_nearby"] is False
         assert (
             cust_route["geometry"]
             == helper_route["geometry"]
@@ -609,3 +612,51 @@ async def test_idle_timeout_recheck_closes_socket_with_4409_when_booking_leaves_
     ) as customer_ws:
         booking.status = "in_progress"
         assert await customer_ws.receive_close(timeout=2.0) == 4409
+
+
+@pytest.mark.asyncio
+async def test_live_gps_ping_sets_is_nearby_true_within_proximity_threshold(
+    tracking_env: tuple[AsyncClient, _TrackingTestEnv],
+) -> None:
+    client, env = tracking_env
+    env.routing_provider._default_route = RouteResult(
+        distance_meters=54.0,
+        duration_seconds=8.0,
+        geometry=[(8.5321, 12.0123), (8.5326, 12.0124)],
+        is_fallback=False,
+    )
+    customer_id = env.add_user(role="customer")
+    helper_id = env.add_user(role="helper")
+    booking = env.add_booking(
+        customer_id=customer_id,
+        helper_id=helper_id,
+        status="en_route",
+    )
+
+    helper_ticket = await _issue_ticket(client, env.auth_headers(helper_id, "helper"))
+    customer_ticket = await _issue_ticket(client, env.auth_headers(customer_id, "customer"))
+
+    async with (
+        _ASGIWebSocketClient(
+            app, f"/api/v1/ws/tracking/{booking.id}", f"ticket={helper_ticket}"
+        ) as helper_ws,
+        _ASGIWebSocketClient(
+            app, f"/api/v1/ws/tracking/{booking.id}", f"ticket={customer_ticket}"
+        ) as customer_ws,
+    ):
+        await helper_ws.send_json(
+            {
+                "type": "gps_ping",
+                "latitude": 12.0123,
+                "longitude": 8.5321,
+                "accuracy_m": 15.0,
+            }
+        )
+        cust_loc = await customer_ws.receive_json()
+        cust_route = await customer_ws.receive_json()
+        helper_route = await helper_ws.receive_json()
+
+        assert cust_loc["accuracy_m"] == 15.0
+        assert cust_route["distance_meters"] == 54.0
+        assert cust_route["is_nearby"] is True
+        assert helper_route["is_nearby"] is True
