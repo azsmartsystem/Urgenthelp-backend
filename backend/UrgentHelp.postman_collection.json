@@ -3347,6 +3347,113 @@
             }
           },
           "response": []
+        },
+        {
+          "name": "List helper payouts queue for ops monitoring (admin)",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{base_url}}/api/v1/admin/payouts",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "admin",
+                "payouts"
+              ],
+              "query": [
+                {
+                  "key": "status",
+                  "value": "failed",
+                  "disabled": true,
+                  "description": ""
+                },
+                {
+                  "key": "include_all",
+                  "value": "False",
+                  "disabled": true,
+                  "description": ""
+                },
+                {
+                  "key": "page",
+                  "value": "1",
+                  "disabled": true,
+                  "description": ""
+                },
+                {
+                  "key": "page_size",
+                  "value": "20",
+                  "disabled": true,
+                  "description": ""
+                }
+              ]
+            },
+            "description": "List helper payouts with raw gateway failure reasons (defaults to failed payouts)."
+          },
+          "response": []
+        },
+        {
+          "name": "Retry a failed helper payout with a fresh transfer reference (admin)",
+          "request": {
+            "method": "POST",
+            "header": [],
+            "url": {
+              "raw": "{{base_url}}/api/v1/admin/payouts/:payout_id/retry",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "admin",
+                "payouts",
+                ":payout_id",
+                "retry"
+              ],
+              "variable": [
+                {
+                  "key": "payout_id",
+                  "value": "00000000-0000-0000-0000-000000000000",
+                  "description": ""
+                }
+              ]
+            },
+            "description": "Re-initiate a failed helper payout using a fresh transfer reference."
+          },
+          "response": []
+        },
+        {
+          "name": "Sync a pending/processing payout status with Paystack (admin)",
+          "request": {
+            "method": "POST",
+            "header": [],
+            "url": {
+              "raw": "{{base_url}}/api/v1/admin/payouts/:payout_id/sync",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "admin",
+                "payouts",
+                ":payout_id",
+                "sync"
+              ],
+              "variable": [
+                {
+                  "key": "payout_id",
+                  "value": "00000000-0000-0000-0000-000000000000",
+                  "description": ""
+                }
+              ]
+            },
+            "description": "Reconcile a pending or processing helper payout without risking double-payout."
+          },
+          "response": []
         }
       ]
     },

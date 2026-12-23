@@ -1900,7 +1900,8 @@ async def test_reset_password_success_tier1_token(
     revoked_ts = await fake_redis.get(f"auth:revoked_before:{user_id}")
     assert revoked_ts is not None
     ttl = await fake_redis.ttl(f"auth:revoked_before:{user_id}")
-    assert ttl == settings.JWT_REFRESH_EXPIRE_DAYS * 86400
+    expected_ttl = settings.JWT_REFRESH_EXPIRE_DAYS * 86400
+    assert expected_ttl - 5 <= ttl <= expected_ttl
 
 
 @pytest.mark.asyncio

@@ -817,3 +817,361 @@ async def test_paystack_gateway_surfaces_error_message_without_data_key() -> Non
                 reason="Test payout",
             )
     assert "starter business" in exc_info.value.detail
+
+
+def test_settings_rejects_paystack_mock_transfers_in_production() -> None:
+    from app.core.config import Settings
+    from pydantic import AnyHttpUrl, PostgresDsn, RedisDsn, ValidationError
+
+    base_db = PostgresDsn("postgresql+asyncpg://user:pass@localhost:5432/uh")
+    base_redis = RedisDsn("redis://localhost:6379/0")
+    secret = "x" * 40
+    private_osrm = AnyHttpUrl("https://osrm.internal.example")
+
+    # Non-production environments allow PAYSTACK_MOCK_TRANSFERS=True
+    dev_settings = Settings(
+        _env_file=None,
+        ENVIRONMENT="development",
+        DATABASE_URL=base_db,
+        REDIS_URL=base_redis,
+        JWT_ACCESS_SECRET=secret,
+        JWT_REFRESH_SECRET=secret,
+        PAYMENT_PROVIDER="paystack",
+        PAYSTACK_SECRET_KEY="sk_test_123",
+        PAYSTACK_MOCK_TRANSFERS=True,
+        FIREBASE_CREDENTIALS_JSON='{"type":"service_account"}',
+        SMS_PROVIDER="mock",
+    )
+    assert dev_settings.PAYSTACK_MOCK_TRANSFERS is True
+
+    staging_settings = Settings(
+        _env_file=None,
+        ENVIRONMENT="staging",
+        DATABASE_URL=base_db,
+        REDIS_URL=base_redis,
+        JWT_ACCESS_SECRET=secret,
+        JWT_REFRESH_SECRET=secret,
+        PAYMENT_PROVIDER="paystack",
+        PAYSTACK_SECRET_KEY="sk_test_123",
+        PAYSTACK_MOCK_TRANSFERS=True,
+        FIREBASE_CREDENTIALS_JSON='{"type":"service_account"}',
+        SMS_PROVIDER="mock",
+        OSRM_BASE_URL=private_osrm,
+    )
+    assert staging_settings.PAYSTACK_MOCK_TRANSFERS is True
+
+    # Production strictly blocks PAYSTACK_MOCK_TRANSFERS=True
+    with pytest.raises(ValidationError, match="PAYSTACK_MOCK_TRANSFERS"):
+        Settings(
+            _env_file=None,
+            ENVIRONMENT="production",
+            DATABASE_URL=base_db,
+            REDIS_URL=base_redis,
+            JWT_ACCESS_SECRET=secret,
+            JWT_REFRESH_SECRET=secret,
+            PAYMENT_PROVIDER="paystack",
+            PAYSTACK_SECRET_KEY="sk_live_123",
+            PAYSTACK_MOCK_TRANSFERS=True,
+            SMS_PROVIDER="termii",
+            TERMII_API_KEY="termii-key",
+            TERMII_SENDER_ID="UrgentHelp",
+            EMAIL_PROVIDER_API_KEY="re_123",
+            EMAIL_FROM_ADDRESS="noreply@urgenthelp.ng",
+            PUSH_PROVIDER="fcm",
+            FIREBASE_CREDENTIALS_JSON='{"type":"service_account"}',
+            STORAGE_PROVIDER="s3",
+            AWS_S3_BUCKET="uh-bucket",
+            AWS_ACCESS_KEY_ID="AKIA123",
+            AWS_SECRET_ACCESS_KEY="secret123",
+            CORS_ORIGINS=["https://urgenthelp.ng"],
+            OSRM_BASE_URL=private_osrm,
+        )
+
+
+@pytest.mark.asyncio
+async def test_trigger_booking_payout_with_mock_transfers_settles_without_gateway() -> None:
+    now = datetime.now(UTC)
+    customer = _make_user(role="customer")
+    helper = _make_user(role="helper")
+    booking = Booking(
+        id=uuid.uuid4(),
+        customer_id=customer.id,
+        helper_id=helper.id,
+        category_id=uuid.uuid4(),
+        status="completed",
+        urgency="standard",
+        duration_hours=2.0,
+        matching_mode="auto",
+        address="Lekki Phase 1",
+        latitude=6.44,
+        longitude=3.47,
+        agreed_price=10_000.0,
+        created_at=now,
+        updated_at=now,
+    )
+    payment = Payment(
+        id=uuid.uuid4(),
+        booking_id=booking.id,
+        customer_id=customer.id,
+        reference="UH-mock-tx-1",
+        provider="paystack",
+        currency="NGN",
+        amount_kobo=1_000_000,
+        customer_fee_kobo=25_000,
+        total_charged_kobo=1_025_000,
+        platform_commission_kobo=100_000,
+        helper_payout_kobo=900_000,
+        status="paid",
+        created_at=now,
+        updated_at=now,
+    )
+    profile = HelperProfile(
+        id=uuid.uuid4(),
+        user_id=helper.id,
+        paystack_recipient_code="RCP_helper_1",
+    )
+
+    def _hydrate(obj: Payout) -> None:
+        obj.id = uuid.uuid4()
+        obj.created_at = now
+        obj.updated_at = now
+
+    db = AsyncMock()
+    db.add = MagicMock(side_effect=_hydrate)
+    db.execute = AsyncMock(
+        side_effect=[
+            _scalar_result(None),  # no existing payout
+            _scalar_result(payment),
+            _scalar_result(profile),
+        ]
+    )
+    gw = MockPaymentGateway()
+    gw_spy = AsyncMock(wraps=gw.initiate_transfer)
+    gw.initiate_transfer = gw_spy  # type: ignore[method-assign]  # spy on mock
+
+    svc = PaymentService(
+        db=db,
+        gateway=gw,
+        paystack_secret_key="sk_test_123",
+        mock_transfers=True,
+    )
+    payout_res = await svc.trigger_booking_payout(booking)
+
+    assert payout_res.status == "success"
+    assert payout_res.transfer_code is not None
+    assert payout_res.transfer_code.startswith("TRF_mock_")
+    assert payout_res.settled_at is not None
+    assert payout_res.failure_reason is None
+    assert payout_res.amount_kobo == 900_000
+    gw_spy.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_retry_failed_payout_refreshes_recipient_and_notifies_helper() -> None:
+    now = datetime.now(UTC)
+    helper_id = uuid.uuid4()
+    booking_id = uuid.uuid4()
+    old_ref = "UHP-old-ref-111"
+    failed_payout = Payout(
+        id=uuid.uuid4(),
+        payment_id=uuid.uuid4(),
+        booking_id=booking_id,
+        helper_id=helper_id,
+        recipient_code="RCP_old",
+        amount_kobo=1_800_000,
+        transfer_reference=old_ref,
+        transfer_code=None,
+        status="failed",
+        failure_reason="[EXTERNAL_SERVICE_ERROR] starter business",
+        settled_at=None,
+        created_at=now,
+        updated_at=now,
+    )
+    updated_profile = HelperProfile(
+        id=uuid.uuid4(),
+        user_id=helper_id,
+        paystack_recipient_code="RCP_updated_new",
+    )
+
+    db = AsyncMock()
+    db.execute = AsyncMock(
+        side_effect=[
+            _scalar_result(failed_payout),
+            _scalar_result(updated_profile),
+        ]
+    )
+    notif_mock = AsyncMock()
+    svc = PaymentService(
+        db=db,
+        gateway=MockPaymentGateway(),
+        paystack_secret_key="sk_test_123",
+        notification_service=notif_mock,
+        mock_transfers=True,
+    )
+
+    retried = await svc.retry_failed_payout(failed_payout.id)
+    assert retried.status == "success"
+    assert retried.transfer_reference != old_ref
+    assert failed_payout.recipient_code == "RCP_updated_new"
+    assert retried.failure_reason is None
+    assert retried.settled_at is not None
+    notif_mock.notify_user.assert_awaited_once()
+    call_kwargs = notif_mock.notify_user.call_args.kwargs
+    assert call_kwargs["event_type"] == "payout.released"
+    assert call_kwargs["user_id"] == helper_id
+
+    # Non-failed payout cannot be retried -> BookingStateError
+    db_state = AsyncMock()
+    db_state.execute = AsyncMock(return_value=_scalar_result(failed_payout))
+    svc_state = PaymentService(
+        db=db_state,
+        gateway=MockPaymentGateway(),
+        paystack_secret_key="sk_test_123",
+    )
+    with pytest.raises(BookingStateError):
+        await svc_state.retry_failed_payout(failed_payout.id)
+
+    # Missing payout -> PaymentNotFoundError
+    db_missing = AsyncMock()
+    db_missing.execute = AsyncMock(return_value=_scalar_result(None))
+    svc_missing = PaymentService(
+        db=db_missing,
+        gateway=MockPaymentGateway(),
+        paystack_secret_key="sk_test_123",
+    )
+    with pytest.raises(PaymentNotFoundError):
+        await svc_missing.retry_failed_payout(uuid.uuid4())
+
+
+@pytest.mark.asyncio
+async def test_sync_payout_status_reconciles_success_failed_and_pending() -> None:
+    from app.modules.payments.gateway import GatewayTransferVerifyResult
+
+    now = datetime.now(UTC)
+    helper_id = uuid.uuid4()
+    booking_id = uuid.uuid4()
+
+    # 1. Mock transfers mode settles stuck processing payout -> success + notifies helper
+    stuck_mock = Payout(
+        id=uuid.uuid4(),
+        payment_id=uuid.uuid4(),
+        booking_id=booking_id,
+        helper_id=helper_id,
+        recipient_code="RCP_1",
+        amount_kobo=1_440_000,
+        transfer_reference="UHP-stuck-1",
+        transfer_code="TRF_mock_old",
+        status="processing",
+        failure_reason=None,
+        settled_at=None,
+        created_at=now,
+        updated_at=now,
+    )
+    db_mock = AsyncMock()
+    db_mock.execute = AsyncMock(return_value=_scalar_result(stuck_mock))
+    notif_mock = AsyncMock()
+    svc_mock = PaymentService(
+        db=db_mock,
+        gateway=MockPaymentGateway(),
+        paystack_secret_key="sk_test_123",
+        notification_service=notif_mock,
+        mock_transfers=True,
+    )
+    synced_ok = await svc_mock.sync_payout_status(stuck_mock.id)
+    assert synced_ok.status == "success"
+    assert synced_ok.settled_at is not None
+    notif_mock.notify_user.assert_awaited_once()
+
+    # 2. Gateway reports reversed/failed -> flips processing -> failed with reason (unlocks retry)
+    stuck_fail = Payout(
+        id=uuid.uuid4(),
+        payment_id=uuid.uuid4(),
+        booking_id=uuid.uuid4(),
+        helper_id=helper_id,
+        recipient_code="RCP_1",
+        amount_kobo=900_000,
+        transfer_reference="UHP-stuck-2",
+        transfer_code="TRF_real_2",
+        status="processing",
+        failure_reason=None,
+        settled_at=None,
+        created_at=now,
+        updated_at=now,
+    )
+    db_fail = AsyncMock()
+    db_fail.execute = AsyncMock(return_value=_scalar_result(stuck_fail))
+    gw_fail = MockPaymentGateway(
+        verified_transfers={
+            "UHP-stuck-2": GatewayTransferVerifyResult(
+                reference="UHP-stuck-2",
+                status="reversed",
+                transfer_code="TRF_real_2",
+                failure_reason="NIP bank reversal",
+            )
+        }
+    )
+    svc_fail = PaymentService(
+        db=db_fail,
+        gateway=gw_fail,
+        paystack_secret_key="sk_test_123",
+    )
+    synced_fail = await svc_fail.sync_payout_status(stuck_fail.id)
+    assert synced_fail.status == "failed"
+    assert synced_fail.failure_reason == "NIP bank reversal"
+
+    # 3. Gateway still pending -> stays processing
+    stuck_pending = Payout(
+        id=uuid.uuid4(),
+        payment_id=uuid.uuid4(),
+        booking_id=uuid.uuid4(),
+        helper_id=helper_id,
+        recipient_code="RCP_1",
+        amount_kobo=900_000,
+        transfer_reference="UHP-stuck-3",
+        transfer_code="TRF_real_3",
+        status="processing",
+        failure_reason=None,
+        settled_at=None,
+        created_at=now,
+        updated_at=now,
+    )
+    db_pend = AsyncMock()
+    db_pend.execute = AsyncMock(return_value=_scalar_result(stuck_pending))
+    gw_pend = MockPaymentGateway(
+        verified_transfers={
+            "UHP-stuck-3": GatewayTransferVerifyResult(
+                reference="UHP-stuck-3",
+                status="pending",
+                transfer_code="TRF_real_3",
+            )
+        }
+    )
+    svc_pend = PaymentService(
+        db=db_pend,
+        gateway=gw_pend,
+        paystack_secret_key="sk_test_123",
+    )
+    synced_pend = await svc_pend.sync_payout_status(stuck_pending.id)
+    assert synced_pend.status == "processing"
+
+    # 4. Already settled payout cannot be synced -> BookingStateError
+    db_done = AsyncMock()
+    db_done.execute = AsyncMock(return_value=_scalar_result(stuck_mock))
+    svc_done = PaymentService(
+        db=db_done,
+        gateway=MockPaymentGateway(),
+        paystack_secret_key="sk_test_123",
+    )
+    with pytest.raises(BookingStateError):
+        await svc_done.sync_payout_status(stuck_mock.id)
+
+    # 5. Missing payout -> PaymentNotFoundError
+    db_missing = AsyncMock()
+    db_missing.execute = AsyncMock(return_value=_scalar_result(None))
+    svc_missing = PaymentService(
+        db=db_missing,
+        gateway=MockPaymentGateway(),
+        paystack_secret_key="sk_test_123",
+    )
+    with pytest.raises(PaymentNotFoundError):
+        await svc_missing.sync_payout_status(uuid.uuid4())

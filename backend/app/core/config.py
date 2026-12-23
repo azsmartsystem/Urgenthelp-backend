@@ -59,6 +59,9 @@ class Settings(BaseSettings):
     PAYSTACK_WEBHOOK_SECRET: str | None = None
     PAYSTACK_BASE_URL: AnyHttpUrl = AnyHttpUrl("https://api.paystack.co")
     PAYSTACK_BANKS_CACHE_TTL_SECONDS: int = Field(default=86_400, ge=60)
+    # Dev/staging only: keep real Paystack checkout while simulating outbound Transfers
+    # (useful on Starter Business test accounts where Paystack blocks /transfer).
+    PAYSTACK_MOCK_TRANSFERS: bool = False
 
     # ── AWS S3 / Object Storage ───────────────────────────────────────────────
     STORAGE_PROVIDER: Literal["s3", "local", "memory"] = "local"
@@ -217,6 +220,10 @@ class Settings(BaseSettings):
 
     @model_validator(mode="after")
     def validate_payment_settings(self) -> Self:
+        if self.PAYSTACK_MOCK_TRANSFERS and self.ENVIRONMENT == "production":
+            raise ValueError(
+                "PAYSTACK_MOCK_TRANSFERS cannot be enabled when ENVIRONMENT is 'production'."
+            )
         if self.PAYMENT_PROVIDER == "paystack":
             key = self.PAYSTACK_SECRET_KEY.strip()
             if not key or "CHANGE_ME" in key:

@@ -8,6 +8,7 @@ from typing import Annotated, Literal, Self
 from app.core.validators import NigerianPhone
 from app.modules.bookings.schemas import BookingResponse, BookingStatus, DisputeStatus
 from app.modules.categories.schemas import CategoryResponse
+from app.modules.payments.schemas import PayoutResponse
 from app.modules.users.schemas import AddressType, IdentityDocumentType, VerificationStatus
 from app.schemas.base import AppBaseModel
 from pydantic import ConfigDict, EmailStr, Field, Strict, field_validator, model_validator
@@ -132,6 +133,7 @@ class PaginatedAdminVerificationsResponse(AppBaseModel):
     total: int
     page: int
     page_size: int
+    counts_by_status: dict[str, int] = Field(default_factory=dict)
 
 
 class RejectVerificationRequest(AppBaseModel):
@@ -352,3 +354,22 @@ class PaginatedAdminDisputesResponse(AppBaseModel):
     total: int
     page: int
     page_size: int
+    counts_by_status: dict[str, int] = Field(default_factory=dict)
+
+
+class AdminPayoutItem(PayoutResponse):
+    """Payout record enriched with helper details for ops monitoring and retry."""
+
+    helper_name: str | None = None
+    helper_phone: str | None = None
+    booking_status: BookingStatus | None = None
+
+
+class PaginatedAdminPayoutsResponse(AppBaseModel):
+    """Paginated list of helper payouts for admin recovery and reconciliation."""
+
+    items: list[AdminPayoutItem]
+    total: int
+    page: int
+    page_size: int
+    counts_by_status: dict[str, int] = Field(default_factory=dict)

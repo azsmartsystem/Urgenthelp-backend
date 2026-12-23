@@ -9,6 +9,7 @@ def _force_mock_providers() -> None:
     os.environ["SMS_PROVIDER"] = "mock"
     os.environ["GEOCODING_PROVIDER"] = "mock"
     os.environ["PAYMENT_PROVIDER"] = "mock"
+    os.environ["PAYSTACK_MOCK_TRANSFERS"] = "false"
     os.environ["PUSH_PROVIDER"] = "mock"
     os.environ["OTP_PROVIDER"] = "redis"
     os.environ["EMAIL_OTP_PROVIDER"] = "redis"

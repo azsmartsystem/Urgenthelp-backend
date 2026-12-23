@@ -12,6 +12,7 @@ from app.core.storage import StorageBackend, get_storage_backend
 from app.db.session import get_db
 from app.modules.admin.schemas import (
     AdminDisputeItem,
+    AdminPayoutItem,
     AdminUserActionResponse,
     AdminUserDetailResponse,
     AdminVerificationItem,
@@ -19,6 +20,7 @@ from app.modules.admin.schemas import (
     CreateCategoryRequest,
     PaginatedAdminBookingsResponse,
     PaginatedAdminDisputesResponse,
+    PaginatedAdminPayoutsResponse,
     PaginatedAdminUsersResponse,
     PaginatedAdminVerificationsResponse,
     RejectVerificationRequest,
@@ -36,6 +38,7 @@ from app.modules.notifications.service import (
     get_notification_service,
 )
 from app.modules.payments.router import _get_service as _get_payment_service
+from app.modules.payments.schemas import PayoutStatus
 from app.modules.payments.service import PaymentService
 from app.modules.users.schemas import VerificationStatus
 from app.schemas.errors import error_responses
@@ -451,4 +454,69 @@ async def resolve_dispute(
         admin_id=_parse_admin_id(current_admin),
         dispute_id=dispute_id,
         payload=payload,
+    )
+
+
+# ─── Payouts Recovery Queue ───────────────────────────────────────────────────
+
+
+@router.get(
+    "/payouts",
+    response_model=PaginatedAdminPayoutsResponse,
+    status_code=200,
+    summary="List helper payouts queue for ops monitoring (admin)",
+    responses=error_responses(401, 403, 422),
+)
+async def list_payouts(
+    _current_admin: Annotated[TokenPayload, RequireAdmin],
+    service: Annotated[AdminService, Depends(_get_service)],
+    status: Annotated[PayoutStatus | None, Query()] = "failed",
+    include_all: Annotated[bool, Query()] = False,
+    page: Annotated[int, Query(ge=1)] = 1,
+    page_size: Annotated[int, Query(ge=1, le=50)] = 20,
+) -> PaginatedAdminPayoutsResponse:
+    """List helper payouts with raw gateway failure reasons (defaults to failed payouts)."""
+    effective_status = None if include_all else status
+    return await service.list_payouts(
+        status=effective_status,
+        page=page,
+        page_size=page_size,
+    )
+
+
+@router.post(
+    "/payouts/{payout_id}/retry",
+    response_model=AdminPayoutItem,
+    status_code=200,
+    summary="Retry a failed helper payout with a fresh transfer reference (admin)",
+    responses=error_responses(401, 403, 404, 422),
+)
+async def retry_payout(
+    payout_id: uuid.UUID,
+    current_admin: Annotated[TokenPayload, RequireAdmin],
+    service: Annotated[AdminService, Depends(_get_service)],
+) -> AdminPayoutItem:
+    """Re-initiate a failed helper payout using a fresh transfer reference."""
+    return await service.retry_payout(
+        admin_id=_parse_admin_id(current_admin),
+        payout_id=payout_id,
+    )
+
+
+@router.post(
+    "/payouts/{payout_id}/sync",
+    response_model=AdminPayoutItem,
+    status_code=200,
+    summary="Sync a pending/processing payout status with Paystack (admin)",
+    responses=error_responses(401, 403, 404, 409, 422),
+)
+async def sync_payout(
+    payout_id: uuid.UUID,
+    current_admin: Annotated[TokenPayload, RequireAdmin],
+    service: Annotated[AdminService, Depends(_get_service)],
+) -> AdminPayoutItem:
+    """Reconcile a pending or processing helper payout without risking double-payout."""
+    return await service.sync_payout(
+        admin_id=_parse_admin_id(current_admin),
+        payout_id=payout_id,
     )

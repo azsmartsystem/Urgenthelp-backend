@@ -75,6 +75,7 @@ class PaymentService:
         redis: aioredis.Redis | None = None,
         banks_cache_ttl_seconds: int = 86_400,
         notification_service: NotificationService | None = None,
+        mock_transfers: bool = False,
     ) -> None:
         self._db = db
         self._gateway = gateway
@@ -84,6 +85,7 @@ class PaymentService:
         self._redis = redis
         self._banks_cache_ttl_seconds = banks_cache_ttl_seconds
         self._notification_service = notification_service
+        self._mock_transfers = mock_transfers
 
     async def _notify_payment_received(self, payment: Payment) -> None:
         if self._notification_service is None:
@@ -583,6 +585,56 @@ class PaymentService:
 
     # ─── Payout & Refund Orchestration (called by BookingService) ─────────────
 
+    async def _dispatch_payout_transfer(self, payout: Payout) -> Payout:
+        """Send an outbound Paystack transfer (or simulate instant settlement in non-prod mock)."""
+        if self._mock_transfers:
+            payout.status = "success"
+            payout.transfer_code = f"TRF_mock_{uuid.uuid4().hex[:10]}"
+            payout.failure_reason = None
+            payout.settled_at = datetime.now(UTC)
+            await self._db.commit()
+            await self._db.refresh(payout)
+            logger.info(
+                "booking_payout_mock_settled",
+                payout_id=str(payout.id),
+                booking_id=str(payout.booking_id),
+                helper_id=str(payout.helper_id),
+                amount_kobo=payout.amount_kobo,
+            )
+            return payout
+
+        try:
+            transfer_res = await self._gateway.initiate_transfer(
+                amount_kobo=payout.amount_kobo,
+                recipient_code=payout.recipient_code,
+                reference=payout.transfer_reference,
+                reason=f"UrgentHelp payout for booking {payout.booking_id}",
+            )
+            payout.status = "processing"
+            payout.transfer_code = transfer_res.transfer_code
+            payout.failure_reason = None
+            await self._db.commit()
+            await self._db.refresh(payout)
+            logger.info(
+                "booking_payout_initiated",
+                payout_id=str(payout.id),
+                booking_id=str(payout.booking_id),
+                helper_id=str(payout.helper_id),
+                amount_kobo=payout.amount_kobo,
+            )
+        except Exception as exc:
+            payout.status = "failed"
+            payout.failure_reason = str(exc)
+            await self._db.commit()
+            await self._db.refresh(payout)
+            logger.error(
+                "booking_payout_transfer_failed",
+                payout_id=str(payout.id),
+                booking_id=str(payout.booking_id),
+                error=str(exc),
+            )
+        return payout
+
     async def trigger_booking_payout(self, booking: Booking) -> PayoutResponse:
         """Trigger the 90% Paystack transfer to the helper's verified bank on completion."""
         existing_res = await self._db.execute(select(Payout).where(Payout.booking_id == booking.id))
@@ -621,35 +673,147 @@ class PaymentService:
         await self._db.commit()
         await self._db.refresh(payout)
 
-        try:
-            transfer_res = await self._gateway.initiate_transfer(
-                amount_kobo=payout.amount_kobo,
-                recipient_code=payout.recipient_code,
-                reference=payout.transfer_reference,
-                reason=f"UrgentHelp payout for booking {booking.id}",
+        payout = await self._dispatch_payout_transfer(payout)
+        return self._to_payout_response(payout)
+
+    async def retry_failed_payout(self, payout_id: uuid.UUID) -> PayoutResponse:
+        """Retry a failed helper payout with a fresh transfer reference and latest bank details."""
+        res = await self._db.execute(select(Payout).where(Payout.id == payout_id).with_for_update())
+        payout = res.scalar_one_or_none()
+        if payout is None:
+            raise PaymentNotFoundError(
+                detail="Payout record not found.",
+                context={"payout_id": str(payout_id)},
             )
-            payout.status = "processing"
-            payout.transfer_code = transfer_res.transfer_code
-            await self._db.commit()
-            await self._db.refresh(payout)
-            logger.info(
-                "booking_payout_initiated",
-                payout_id=str(payout.id),
-                booking_id=str(booking.id),
-                helper_id=str(booking.helper_id),
-                amount_kobo=payout.amount_kobo,
+        if payout.status != "failed":
+            raise BookingStateError(
+                detail=f"Only failed payouts can be retried (current: '{payout.status}').",
+                context={"payout_id": str(payout_id), "status": payout.status},
             )
-        except Exception as exc:
-            payout.status = "failed"
-            payout.failure_reason = str(exc)
-            await self._db.commit()
-            await self._db.refresh(payout)
-            logger.error(
-                "booking_payout_transfer_failed",
-                payout_id=str(payout.id),
-                booking_id=str(booking.id),
-                error=str(exc),
+
+        profile_res = await self._db.execute(
+            select(HelperProfile).where(HelperProfile.user_id == payout.helper_id)
+        )
+        profile = profile_res.scalar_one_or_none()
+        if profile is not None and profile.paystack_recipient_code:
+            payout.recipient_code = profile.paystack_recipient_code
+
+        payout.transfer_reference = f"UHP-{payout.booking_id.hex[:8]}-{uuid.uuid4().hex[:10]}"
+        payout.transfer_code = None
+        payout.failure_reason = None
+        payout.status = "pending"
+        await self._db.commit()
+        await self._db.refresh(payout)
+
+        payout = await self._dispatch_payout_transfer(payout)
+        if payout.status in ("processing", "success") and self._notification_service is not None:
+            amount_ngn = round(payout.amount_kobo / 100.0, 2)
+            try:
+                await self._notification_service.notify_user(
+                    user_id=payout.helper_id,
+                    event_type="payout.released",
+                    title="Payout Sent!" if payout.status == "success" else "Payout Initiated",
+                    body=(
+                        f"Your payout of NGN {amount_ngn:,.2f} has been "
+                        + (
+                            "settled to your bank account."
+                            if payout.status == "success"
+                            else "re-initiated to your bank account."
+                        )
+                    ),
+                    data={
+                        "event": "payout.released",
+                        "booking_id": str(payout.booking_id),
+                        "payout_id": str(payout.id),
+                    },
+                    commit=True,
+                )
+            except Exception as exc:
+                logger.warning(
+                    "payout_retry_notification_failed",
+                    payout_id=str(payout.id),
+                    error=str(exc),
+                )
+        return self._to_payout_response(payout)
+
+    async def sync_payout_status(self, payout_id: uuid.UUID) -> PayoutResponse:
+        """Reconcile a pending/processing payout against the gateway without double-paying."""
+        res = await self._db.execute(select(Payout).where(Payout.id == payout_id).with_for_update())
+        payout = res.scalar_one_or_none()
+        if payout is None:
+            raise PaymentNotFoundError(
+                detail="Payout record not found.",
+                context={"payout_id": str(payout_id)},
             )
+        if payout.status not in ("pending", "processing"):
+            raise BookingStateError(
+                detail=(
+                    "Only pending or processing payouts can be synced "
+                    f"(current: '{payout.status}')."
+                ),
+                context={"payout_id": str(payout_id), "status": payout.status},
+            )
+
+        previous_status = payout.status
+        if self._mock_transfers:
+            payout.transfer_code = payout.transfer_code or f"TRF_mock_{uuid.uuid4().hex[:10]}"
+            payout.status = "success"
+            payout.failure_reason = None
+            payout.settled_at = datetime.now(UTC)
+        else:
+            verified = await self._gateway.verify_transfer(payout.transfer_reference)
+            if verified.transfer_code:
+                payout.transfer_code = verified.transfer_code
+            gw_status = verified.status.lower()
+            if gw_status == "success":
+                payout.status = "success"
+                payout.failure_reason = None
+                payout.settled_at = datetime.now(UTC)
+            elif gw_status in ("failed", "reversed", "abandoned"):
+                payout.status = "failed"
+                payout.failure_reason = (
+                    verified.failure_reason or f"Transfer {gw_status} at payment gateway."
+                )
+            else:
+                payout.status = "processing"
+
+        await self._db.commit()
+        await self._db.refresh(payout)
+
+        logger.info(
+            "booking_payout_status_synced",
+            payout_id=str(payout.id),
+            booking_id=str(payout.booking_id),
+            previous_status=previous_status,
+            new_status=payout.status,
+            transfer_reference=payout.transfer_reference,
+            mocked=self._mock_transfers,
+        )
+
+        if payout.status == "success" and self._notification_service is not None:
+            amount_ngn = round(payout.amount_kobo / 100.0, 2)
+            try:
+                await self._notification_service.notify_user(
+                    user_id=payout.helper_id,
+                    event_type="payout.released",
+                    title="Payout Sent!",
+                    body=(
+                        f"Your payout of NGN {amount_ngn:,.2f} has been "
+                        "settled to your bank account."
+                    ),
+                    data={
+                        "event": "payout.released",
+                        "booking_id": str(payout.booking_id),
+                        "payout_id": str(payout.id),
+                    },
+                    commit=True,
+                )
+            except Exception as exc:
+                logger.warning(
+                    "payout_sync_notification_failed",
+                    payout_id=str(payout.id),
+                    error=str(exc),
+                )
 
         return self._to_payout_response(payout)
 

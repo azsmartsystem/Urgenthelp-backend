@@ -25,6 +25,7 @@ from app.modules.admin.schemas import (
     AdminBookingItem,
     AdminDisputeItem,
     AdminHelperProfileSummary,
+    AdminPayoutItem,
     AdminUserActionResponse,
     AdminUserDetailResponse,
     AdminUserSummary,
@@ -34,6 +35,7 @@ from app.modules.admin.schemas import (
     CreateCategoryRequest,
     PaginatedAdminBookingsResponse,
     PaginatedAdminDisputesResponse,
+    PaginatedAdminPayoutsResponse,
     PaginatedAdminUsersResponse,
     PaginatedAdminVerificationsResponse,
     ResolveDisputeRequest,
@@ -49,7 +51,8 @@ from app.modules.categories.schemas import CategoryResponse
 from app.modules.helpers.model import HelperProfile
 from app.modules.notifications.schemas import NotificationContent
 from app.modules.notifications.service import NotificationService
-from app.modules.payments.model import Payment
+from app.modules.payments.model import Payment, Payout
+from app.modules.payments.schemas import PayoutStatus
 from app.modules.payments.service import PaymentService
 from app.modules.users.model import IdentityVerification, User
 from app.modules.users.schemas import AddressType, IdentityDocumentType, VerificationStatus
@@ -425,10 +428,18 @@ class AdminService:
         if status is not None:
             filters.append(IdentityVerification.status == status)
 
-        total_res = await self._db.execute(
-            select(func.count(IdentityVerification.id)).where(*filters)
+        counts_res = await self._db.execute(
+            select(IdentityVerification.status, func.count(IdentityVerification.id)).group_by(
+                IdentityVerification.status
+            )
         )
-        total = int(total_res.scalar_one())
+        counts_by_status: dict[str, int] = {"pending": 0, "approved": 0, "rejected": 0}
+        for row_status, row_count in counts_res.all():
+            counts_by_status[str(row_status)] = int(row_count)
+        counts_by_status["all"] = sum(
+            counts_by_status[k] for k in ("pending", "approved", "rejected")
+        )
+        total = counts_by_status[status] if status is not None else counts_by_status["all"]
 
         offset = (page - 1) * page_size
         rows_res = await self._db.execute(
@@ -448,6 +459,7 @@ class AdminService:
             total=total,
             page=page,
             page_size=page_size,
+            counts_by_status=counts_by_status,
         )
 
     async def _review_verification(
@@ -856,8 +868,22 @@ class AdminService:
         if status is not None:
             filters.append(BookingDispute.status == status)
 
-        total_res = await self._db.execute(select(func.count(BookingDispute.id)).where(*filters))
-        total = int(total_res.scalar_one())
+        counts_res = await self._db.execute(
+            select(BookingDispute.status, func.count(BookingDispute.id)).group_by(
+                BookingDispute.status
+            )
+        )
+        counts_by_status: dict[str, int] = {
+            "open": 0,
+            "resolved_completed": 0,
+            "resolved_cancelled": 0,
+        }
+        for row_status, row_count in counts_res.all():
+            counts_by_status[str(row_status)] = int(row_count)
+        counts_by_status["all"] = sum(
+            counts_by_status[k] for k in ("open", "resolved_completed", "resolved_cancelled")
+        )
+        total = counts_by_status[status] if status is not None else counts_by_status["all"]
 
         offset = (page - 1) * page_size
         order_col = (
@@ -885,6 +911,7 @@ class AdminService:
             total=total,
             page=page,
             page_size=page_size,
+            counts_by_status=counts_by_status,
         )
 
     async def resolve_dispute(
@@ -1012,6 +1039,137 @@ class AdminService:
             outcome=payload.outcome,
         )
         return await self._to_admin_dispute_item(dispute)
+
+    # ─── Payouts Monitoring & Retry ───────────────────────────────────────────
+
+    @staticmethod
+    def _to_admin_payout_item(
+        payout: Payout,
+        helper: User | None,
+        booking: Booking | None,
+    ) -> AdminPayoutItem:
+        return AdminPayoutItem(
+            id=payout.id,
+            payment_id=payout.payment_id,
+            booking_id=payout.booking_id,
+            helper_id=payout.helper_id,
+            amount_kobo=payout.amount_kobo,
+            amount_ngn=round(payout.amount_kobo / 100.0, 2),
+            transfer_reference=payout.transfer_reference,
+            transfer_code=payout.transfer_code,
+            status=cast(PayoutStatus, payout.status),
+            failure_reason=payout.failure_reason,
+            settled_at=payout.settled_at,
+            created_at=payout.created_at,
+            updated_at=payout.updated_at,
+            helper_name=helper.full_name if helper is not None else None,
+            helper_phone=helper.phone if helper is not None else None,
+            booking_status=cast(BookingStatus, booking.status) if booking is not None else None,
+        )
+
+    async def list_payouts(
+        self,
+        *,
+        status: PayoutStatus | None = "failed",
+        page: int = 1,
+        page_size: int = 20,
+    ) -> PaginatedAdminPayoutsResponse:
+        """List helper payouts (defaults to failed queue for ops recovery)."""
+        filters: list[ColumnElement[bool]] = []
+        if status is not None:
+            filters.append(Payout.status == status)
+
+        counts_res = await self._db.execute(
+            select(Payout.status, func.count(Payout.id)).group_by(Payout.status)
+        )
+        counts_by_status: dict[str, int] = {
+            "failed": 0,
+            "processing": 0,
+            "pending": 0,
+            "success": 0,
+        }
+        for row_status, row_count in counts_res.all():
+            counts_by_status[str(row_status)] = int(row_count)
+        counts_by_status["all"] = sum(
+            counts_by_status[k] for k in ("failed", "processing", "pending", "success")
+        )
+        total = counts_by_status[status] if status is not None else counts_by_status["all"]
+
+        offset = (page - 1) * page_size
+        rows_res = await self._db.execute(
+            select(Payout, User, Booking)
+            .outerjoin(User, User.id == Payout.helper_id)
+            .outerjoin(Booking, Booking.id == Payout.booking_id)
+            .where(*filters)
+            .order_by(Payout.created_at.desc(), Payout.id.desc())
+            .offset(offset)
+            .limit(page_size)
+        )
+        rows = list(rows_res.all())
+        items = [self._to_admin_payout_item(p, u, b) for p, u, b in rows]
+        return PaginatedAdminPayoutsResponse(
+            items=items,
+            total=total,
+            page=page,
+            page_size=page_size,
+            counts_by_status=counts_by_status,
+        )
+
+    async def retry_payout(
+        self,
+        *,
+        admin_id: uuid.UUID,
+        payout_id: uuid.UUID,
+    ) -> AdminPayoutItem:
+        """Re-dispatch a failed helper payout via PaymentService."""
+        if self._payment_service is None:
+            raise RuntimeError("PaymentService is required to retry payouts.")
+        retried = await self._payment_service.retry_failed_payout(payout_id)
+        row_res = await self._db.execute(
+            select(Payout, User, Booking)
+            .outerjoin(User, User.id == Payout.helper_id)
+            .outerjoin(Booking, Booking.id == Payout.booking_id)
+            .where(Payout.id == retried.id)
+        )
+        row = row_res.first()
+        logger.info(
+            "admin_payout_retried",
+            admin_id=str(admin_id),
+            payout_id=str(payout_id),
+            new_status=retried.status,
+            transfer_reference=retried.transfer_reference,
+        )
+        if row is not None:
+            return self._to_admin_payout_item(row[0], row[1], row[2])
+        return AdminPayoutItem(**retried.model_dump())
+
+    async def sync_payout(
+        self,
+        *,
+        admin_id: uuid.UUID,
+        payout_id: uuid.UUID,
+    ) -> AdminPayoutItem:
+        """Reconcile a pending/processing payout's status with the gateway."""
+        if self._payment_service is None:
+            raise RuntimeError("PaymentService is required to sync payouts.")
+        synced = await self._payment_service.sync_payout_status(payout_id)
+        row_res = await self._db.execute(
+            select(Payout, User, Booking)
+            .outerjoin(User, User.id == Payout.helper_id)
+            .outerjoin(Booking, Booking.id == Payout.booking_id)
+            .where(Payout.id == synced.id)
+        )
+        row = row_res.first()
+        logger.info(
+            "admin_payout_synced",
+            admin_id=str(admin_id),
+            payout_id=str(payout_id),
+            new_status=synced.status,
+            transfer_reference=synced.transfer_reference,
+        )
+        if row is not None:
+            return self._to_admin_payout_item(row[0], row[1], row[2])
+        return AdminPayoutItem(**synced.model_dump())
 
 
 LiteralUrgency = Literal["standard", "urgent"]

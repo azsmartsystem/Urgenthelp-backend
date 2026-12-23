@@ -426,6 +426,7 @@ async def run_sweep_once(settings: Settings | None = None) -> SweepSummary:
                 redis=redis_client,
                 banks_cache_ttl_seconds=cfg.PAYSTACK_BANKS_CACHE_TTL_SECONDS,
                 notification_service=notification_service,
+                mock_transfers=cfg.PAYSTACK_MOCK_TRANSFERS,
             )
             sweep = BookingSweepService(
                 db=db,

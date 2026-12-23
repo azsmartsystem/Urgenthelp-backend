@@ -47,6 +47,7 @@ def _get_service(
         redis=redis,
         banks_cache_ttl_seconds=settings.PAYSTACK_BANKS_CACHE_TTL_SECONDS,
         notification_service=notification_service,
+        mock_transfers=settings.PAYSTACK_MOCK_TRANSFERS,
     )
 
 

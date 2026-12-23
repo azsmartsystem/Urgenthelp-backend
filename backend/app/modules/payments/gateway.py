@@ -76,6 +76,14 @@ class GatewayVerifyResult:
     gateway_reference: str | None = None
 
 
+@dataclass(frozen=True, slots=True)
+class GatewayTransferVerifyResult:
+    reference: str
+    status: str
+    transfer_code: str | None = None
+    failure_reason: str | None = None
+
+
 def paystack_checkout_fee_kobo(gross_kobo: int) -> int:
     """Compute Paystack Nigeria local collection fee (1.5% + ₦100, waived < ₦2,500, cap ₦2,000)."""
     if gross_kobo <= 0:
@@ -270,6 +278,10 @@ class PaymentGateway(Protocol):
 
     async def verify_transaction(self, reference: str) -> GatewayVerifyResult:
         """Actively verify a transaction's status and amount with the payment gateway."""
+        ...
+
+    async def verify_transfer(self, reference: str) -> GatewayTransferVerifyResult:
+        """Actively verify an outbound transfer's settlement status with the gateway."""
         ...
 
 
@@ -525,6 +537,28 @@ class PaystackGateway:
             gateway_reference=str(gateway_id) if gateway_id is not None else None,
         )
 
+    async def verify_transfer(self, reference: str) -> GatewayTransferVerifyResult:
+        encoded_ref = quote(reference, safe="")
+        data = await self._request("GET", f"/transfer/verify/{encoded_ref}")
+        if not isinstance(data, dict):
+            raise ExternalServiceError(detail="Payment gateway did not return transfer data.")
+        status_val = data.get("status")
+        code_val = data.get("transfer_code")
+        failures_val = data.get("failures")
+        failure_reason: str | None = None
+        if isinstance(failures_val, str) and failures_val.strip():
+            failure_reason = failures_val.strip()
+        elif (
+            isinstance(data.get("gateway_response"), str) and str(data["gateway_response"]).strip()
+        ):
+            failure_reason = str(data["gateway_response"]).strip()
+        return GatewayTransferVerifyResult(
+            reference=str(data.get("reference") or reference),
+            status=status_val.lower() if isinstance(status_val, str) else "pending",
+            transfer_code=code_val if isinstance(code_val, str) else None,
+            failure_reason=failure_reason,
+        )
+
 
 _MOCK_BANKS: tuple[BankInfo, ...] = (
     BankInfo(name="Access Bank", code="044", slug="access-bank"),
@@ -546,12 +580,16 @@ class MockPaymentGateway:
         *,
         fail_transfers: bool = False,
         verified_results: dict[str, GatewayVerifyResult] | None = None,
+        verified_transfers: dict[str, GatewayTransferVerifyResult] | None = None,
     ) -> None:
         self.initialized: list[dict[str, object]] = []
         self.transfers: list[dict[str, object]] = []
         self.refunds: list[dict[str, object]] = []
         self.fail_transfers = fail_transfers
         self.verified_results: dict[str, GatewayVerifyResult] = dict(verified_results or {})
+        self.verified_transfers: dict[str, GatewayTransferVerifyResult] = dict(
+            verified_transfers or {}
+        )
 
     async def list_banks(self) -> list[BankInfo]:
         return list(_MOCK_BANKS)
@@ -650,6 +688,15 @@ class MockPaymentGateway:
         if reference in self.verified_results:
             return self.verified_results[reference]
         return GatewayVerifyResult(reference=reference, status="pending", amount_kobo=0)
+
+    async def verify_transfer(self, reference: str) -> GatewayTransferVerifyResult:
+        if reference in self.verified_transfers:
+            return self.verified_transfers[reference]
+        return GatewayTransferVerifyResult(
+            reference=reference,
+            status="success",
+            transfer_code=f"TRF_mock_{reference[:12]}",
+        )
 
 
 def get_payment_gateway(settings: Settings | None = None) -> PaymentGateway:

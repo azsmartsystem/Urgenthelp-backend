@@ -356,7 +356,7 @@ async def test_list_and_review_verifications_with_verified_email_gate() -> None:
     db.execute = AsyncMock(
         side_effect=[
             # list_verifications
-            _scalar_result(1),
+            _rows_result([("pending", 1), ("approved", 2)]),
             _rows_result([(verif_ok, verified_user)]),
             # approve_verification (success) + NotificationPreference lookup
             _scalar_result(verif_ok),
@@ -379,6 +379,7 @@ async def test_list_and_review_verifications_with_verified_email_gate() -> None:
 
     listed = await svc.list_verifications(status="pending")
     assert listed.total == 1
+    assert listed.counts_by_status == {"pending": 1, "approved": 2, "rejected": 0, "all": 3}
     assert listed.items[0].document_url.endswith("?expires_in=900")
     assert listed.items[0].user_email_verified is True
 
@@ -715,7 +716,7 @@ async def test_admin_list_and_resolve_disputes_release_and_refund() -> None:
     db = AsyncMock()
     db.execute = AsyncMock(
         side_effect=[
-            _scalar_result(1),
+            _rows_result([("open", 1), ("resolved_completed", 3)]),
             _scalars_result([dispute]),
             _scalar_result(dispute),
             _scalar_result(booking),
@@ -729,6 +730,12 @@ async def test_admin_list_and_resolve_disputes_release_and_refund() -> None:
 
     listed = await svc.list_disputes(status="open")
     assert listed.total == 1
+    assert listed.counts_by_status == {
+        "open": 1,
+        "resolved_completed": 3,
+        "resolved_cancelled": 0,
+        "all": 4,
+    }
     assert listed.items[0].reason == "Poor quality of work"
 
     resolved = await svc.resolve_dispute(
@@ -825,3 +832,122 @@ async def test_admin_list_and_resolve_disputes_release_and_refund() -> None:
     assert booking2.status == "completed"
     assert profile.completed_jobs_count == 3
     payment_svc_2.trigger_booking_payout.assert_awaited_once_with(booking2)
+
+
+@pytest.mark.asyncio
+async def test_admin_list_and_retry_failed_payouts() -> None:
+    from app.modules.payments.model import Payout
+    from app.modules.payments.schemas import PayoutResponse
+
+    now = datetime.now(UTC)
+    admin_id = uuid.uuid4()
+    customer = _make_user(role="customer", full_name="Ada Customer")
+    helper = _make_user(role="helper", full_name="Chidi Plumber", phone="2348033334444")
+    cat = _make_category()
+    booking = Booking(
+        id=uuid.uuid4(),
+        customer_id=customer.id,
+        helper_id=helper.id,
+        category_id=cat.id,
+        status="completed",
+        urgency="standard",
+        duration_hours=2.0,
+        matching_mode="auto",
+        address="Yaba, Lagos",
+        latitude=6.51,
+        longitude=3.38,
+        agreed_price=20_000.0,
+        auto_confirmed=False,
+        created_at=now,
+        updated_at=now,
+    )
+    failed_payout = Payout(
+        id=uuid.uuid4(),
+        payment_id=uuid.uuid4(),
+        booking_id=booking.id,
+        helper_id=helper.id,
+        recipient_code="RCP_chidi",
+        amount_kobo=1_800_000,
+        transfer_reference="UHP-fail-001",
+        transfer_code=None,
+        status="failed",
+        failure_reason="[EXTERNAL_SERVICE_ERROR] starter business",
+        settled_at=None,
+        created_at=now,
+        updated_at=now,
+    )
+    retried_payout = Payout(
+        id=failed_payout.id,
+        payment_id=failed_payout.payment_id,
+        booking_id=booking.id,
+        helper_id=helper.id,
+        recipient_code="RCP_chidi",
+        amount_kobo=1_800_000,
+        transfer_reference="UHP-retry-002",
+        transfer_code="TRF_mock_abc123",
+        status="success",
+        failure_reason=None,
+        settled_at=now,
+        created_at=now,
+        updated_at=now,
+    )
+
+    row_first_res = MagicMock()
+    row_first_res.first.return_value = (retried_payout, helper, booking)
+
+    db = AsyncMock()
+    db.execute = AsyncMock(
+        side_effect=[
+            _rows_result([("failed", 1), ("processing", 2), ("success", 7)]),
+            _rows_result([(failed_payout, helper, booking)]),
+            row_first_res,
+            row_first_res,
+        ]
+    )
+    payment_svc = AsyncMock()
+    payout_resp = PayoutResponse(
+        id=retried_payout.id,
+        payment_id=retried_payout.payment_id,
+        booking_id=retried_payout.booking_id,
+        helper_id=retried_payout.helper_id,
+        amount_kobo=retried_payout.amount_kobo,
+        amount_ngn=18_000.0,
+        transfer_reference=retried_payout.transfer_reference,
+        transfer_code=retried_payout.transfer_code,
+        status="success",
+        failure_reason=None,
+        settled_at=now,
+        created_at=now,
+        updated_at=now,
+    )
+    payment_svc.retry_failed_payout = AsyncMock(return_value=payout_resp)
+    payment_svc.sync_payout_status = AsyncMock(return_value=payout_resp)
+
+    svc, _, _ = _build_admin_service(db)
+    svc._payment_service = payment_svc
+
+    listed = await svc.list_payouts(status="failed")
+    assert listed.total == 1
+    assert listed.counts_by_status == {
+        "failed": 1,
+        "processing": 2,
+        "pending": 0,
+        "success": 7,
+        "all": 10,
+    }
+    assert listed.items[0].helper_name == "Chidi Plumber"
+    assert listed.items[0].helper_phone == "2348033334444"
+    assert listed.items[0].booking_status == "completed"
+    assert "starter business" in (listed.items[0].failure_reason or "")
+
+    retried = await svc.retry_payout(admin_id=admin_id, payout_id=failed_payout.id)
+    assert retried.status == "success"
+    assert retried.transfer_reference == "UHP-retry-002"
+    assert retried.helper_name == "Chidi Plumber"
+    assert retried.failure_reason is None
+    payment_svc.retry_failed_payout.assert_awaited_once_with(failed_payout.id)
+
+    synced = await svc.sync_payout(admin_id=admin_id, payout_id=failed_payout.id)
+    assert synced.status == "success"
+    assert synced.helper_name == "Chidi Plumber"
+    payment_svc.sync_payout_status.assert_awaited_once_with(failed_payout.id)
