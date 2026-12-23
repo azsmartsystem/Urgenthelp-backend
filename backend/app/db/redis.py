@@ -14,13 +14,21 @@ _redis_pool: aioredis.ConnectionPool | None = None
 
 
 def get_redis_pool(settings: Settings) -> aioredis.ConnectionPool:
-    """Return the global Redis connection pool."""
+    """Return the global Redis connection pool.
+
+    Uses RESP2 (``protocol=2``) so redis-py 8.x does not issue Redis Enterprise
+    ``CLIENT MAINT_NOTIFICATIONS`` handshakes that hang/timeout on Upstash Redis.
+    """
     global _redis_pool
     if _redis_pool is None:
         _redis_pool = aioredis.ConnectionPool.from_url(
             str(settings.REDIS_URL),
             encoding="utf-8",
             decode_responses=True,
+            protocol=2,
+            socket_connect_timeout=5,
+            health_check_interval=30,
+            retry_on_timeout=True,
         )
     return _redis_pool
 

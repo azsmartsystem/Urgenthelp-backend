@@ -39,13 +39,17 @@ def configure_logging() -> None:
             structlog.processors.JSONRenderer(),
         ]
     else:
-        # Human-readable coloured output for local development
+        # Human-readable coloured output for local development.
+        # Use plain_traceback instead of structlog's default Rich traceback with
+        # show_locals=True so logs stay compact and never leak credentials from
+        # local frame variables (e.g. Redis auth_args).
         formatter_processors = [
             structlog.stdlib.ProcessorFormatter.remove_processors_meta,
             structlog.dev.ConsoleRenderer(
                 colors=True,
                 pad_level=False,
                 pad_event_to=0,
+                exception_formatter=structlog.dev.plain_traceback,
             ),
         ]
 
