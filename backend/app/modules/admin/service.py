@@ -52,7 +52,7 @@ from app.modules.helpers.model import HelperProfile
 from app.modules.notifications.schemas import NotificationContent
 from app.modules.notifications.service import NotificationService
 from app.modules.payments.model import Payment, Payout
-from app.modules.payments.schemas import PayoutStatus
+from app.modules.payments.schemas import PayoutStatus, PayoutType
 from app.modules.payments.service import PaymentService
 from app.modules.users.model import IdentityVerification, User
 from app.modules.users.schemas import AddressType, IdentityDocumentType, VerificationStatus
@@ -1053,11 +1053,14 @@ class AdminService:
             payment_id=payout.payment_id,
             booking_id=payout.booking_id,
             helper_id=payout.helper_id,
+            payout_type=cast(PayoutType, payout.payout_type or "job_settlement"),
             amount_kobo=payout.amount_kobo,
             amount_ngn=round(payout.amount_kobo / 100.0, 2),
             transfer_reference=payout.transfer_reference,
             transfer_code=payout.transfer_code,
             status=cast(PayoutStatus, payout.status),
+            scheduled_release_at=payout.scheduled_release_at,
+            requires_review=bool(payout.requires_review),
             failure_reason=payout.failure_reason,
             settled_at=payout.settled_at,
             created_at=payout.created_at,

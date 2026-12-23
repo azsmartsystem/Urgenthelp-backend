@@ -36,13 +36,14 @@ logger = structlog.get_logger(__name__)
 
 @dataclass(frozen=True)
 class SweepSummary:
-    """Counts of bookings processed in a single periodic sweep tick."""
+    """Counts of bookings and payouts processed in a single periodic sweep tick."""
 
     auto_settled: int
     unpaid_expired: int
     stale_accepted_nudged: int
     stale_in_progress_nudged: int
     ran_at: datetime
+    compensations_released: int = 0
 
 
 class BookingSweepService:
@@ -385,18 +386,26 @@ class BookingSweepService:
 
         return nudged
 
+    async def release_due_compensations(self, now_utc: datetime) -> int:
+        """Dispatch en-route cancellation compensation payouts whose cooling-off window elapsed."""
+        if self._payment_service is None:
+            return 0
+        return await self._payment_service.release_due_compensation_payouts(now_utc=now_utc)
+
     async def run_all(self, *, now_utc: datetime | None = None) -> SweepSummary:
-        """Execute all four booking safeguard sweeps and return a structured summary."""
+        """Execute all five booking/payout safeguard sweeps and return a structured summary."""
         current = ensure_utc(now_utc) if now_utc is not None else datetime.now(UTC)
         auto_settled = await self.auto_settle_awaiting_confirmation(current)
         unpaid_expired = await self.expire_unpaid_accepted_bookings(current)
         stale_accepted_nudged = await self.nudge_stale_accepted_bookings(current)
         stale_in_progress_nudged = await self.nudge_stale_in_progress_bookings(current)
+        compensations_released = await self.release_due_compensations(current)
         summary = SweepSummary(
             auto_settled=auto_settled,
             unpaid_expired=unpaid_expired,
             stale_accepted_nudged=stale_accepted_nudged,
             stale_in_progress_nudged=stale_in_progress_nudged,
+            compensations_released=compensations_released,
             ran_at=current,
         )
         logger.info(
@@ -405,6 +414,7 @@ class BookingSweepService:
             unpaid_expired=summary.unpaid_expired,
             stale_accepted_nudged=summary.stale_accepted_nudged,
             stale_in_progress_nudged=summary.stale_in_progress_nudged,
+            compensations_released=summary.compensations_released,
         )
         return summary
 
@@ -427,6 +437,8 @@ async def run_sweep_once(settings: Settings | None = None) -> SweepSummary:
                 banks_cache_ttl_seconds=cfg.PAYSTACK_BANKS_CACHE_TTL_SECONDS,
                 notification_service=notification_service,
                 mock_transfers=cfg.PAYSTACK_MOCK_TRANSFERS,
+                compensation_delay_hours=cfg.EN_ROUTE_COMPENSATION_DELAY_HOURS,
+                compensation_monthly_cap=cfg.EN_ROUTE_COMPENSATION_MONTHLY_CAP,
             )
             sweep = BookingSweepService(
                 db=db,

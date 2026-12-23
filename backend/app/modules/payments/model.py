@@ -6,6 +6,7 @@ from datetime import datetime
 from app.db.base import Base, TimestampMixin, UUIDPrimaryKeyMixin
 from sqlalchemy import (
     BigInteger,
+    Boolean,
     DateTime,
     Enum,
     ForeignKey,
@@ -62,9 +63,28 @@ class Payment(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     total_charged_kobo: Mapped[int] = mapped_column(BigInteger, nullable=False)
     platform_commission_kobo: Mapped[int] = mapped_column(BigInteger, nullable=False)
     helper_payout_kobo: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    refunded_amount_kobo: Mapped[int] = mapped_column(
+        BigInteger,
+        nullable=False,
+        default=0,
+        server_default=text("0"),
+    )
+    cancellation_fee_kobo: Mapped[int] = mapped_column(
+        BigInteger,
+        nullable=False,
+        default=0,
+        server_default=text("0"),
+    )
 
     status: Mapped[str] = mapped_column(
-        Enum("pending", "paid", "failed", "refunded", name="payment_status_enum"),
+        Enum(
+            "pending",
+            "paid",
+            "failed",
+            "refunded",
+            "partially_refunded",
+            name="payment_status_enum",
+        ),
         nullable=False,
         default="pending",
         server_default=text("'pending'"),
@@ -77,9 +97,23 @@ class Payment(UUIDPrimaryKeyMixin, TimestampMixin, Base):
 
 
 class Payout(UUIDPrimaryKeyMixin, TimestampMixin, Base):
-    """90% split settlement transfer to a helper's Nigerian bank account on completion."""
+    """Helper settlement or en-route cancellation compensation transfer."""
 
     __tablename__ = "payouts"
+    __table_args__ = (
+        Index(
+            "ix_payouts_sweep_due",
+            "status",
+            "payout_type",
+            "scheduled_release_at",
+        ),
+        Index(
+            "ix_payouts_helper_type_created",
+            "helper_id",
+            "payout_type",
+            "created_at",
+        ),
+    )
 
     payment_id: Mapped[uuid.UUID] = mapped_column(
         UUID(as_uuid=True),
@@ -100,6 +134,17 @@ class Payout(UUIDPrimaryKeyMixin, TimestampMixin, Base):
         nullable=False,
         index=True,
     )
+    payout_type: Mapped[str] = mapped_column(
+        Enum(
+            "job_settlement",
+            "cancellation_compensation",
+            name="payout_type_enum",
+        ),
+        nullable=False,
+        default="job_settlement",
+        server_default=text("'job_settlement'"),
+        index=True,
+    )
     recipient_code: Mapped[str] = mapped_column(String(100), nullable=False)
     amount_kobo: Mapped[int] = mapped_column(BigInteger, nullable=False)
     transfer_reference: Mapped[str] = mapped_column(
@@ -112,6 +157,17 @@ class Payout(UUIDPrimaryKeyMixin, TimestampMixin, Base):
         default="pending",
         server_default=text("'pending'"),
         index=True,
+    )
+    scheduled_release_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True),
+        nullable=True,
+        index=True,
+    )
+    requires_review: Mapped[bool] = mapped_column(
+        Boolean,
+        nullable=False,
+        default=False,
+        server_default=text("false"),
     )
     failure_reason: Mapped[str | None] = mapped_column(Text, nullable=True)
     settled_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)

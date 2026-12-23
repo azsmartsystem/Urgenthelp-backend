@@ -1,6 +1,7 @@
 """Booking service — lifecycle, pricing, dual-mode matching, and state machine."""
 
 import uuid
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import cast
 
@@ -38,6 +39,8 @@ from app.modules.bookings.schemas import (
     BookingSortBy,
     BookingStatus,
     BookingUrgency,
+    CancellationPreviewResponse,
+    CancelPolicyReason,
     CounterOfferRequest,
     CreateBookingRequest,
     CreateBookingResponse,
@@ -74,6 +77,11 @@ MAX_MATCH_SEARCH_RADIUS_KM = 50.0
 DEFAULT_AVG_RESPONSE_MINUTES = 15.0
 DEFAULT_CONFLICT_BUFFER_MINUTES = 30
 DEFAULT_NO_SHOW_GRACE_MINUTES = 30
+DEFAULT_EN_ROUTE_CANCEL_HELPER_RATE = 0.20
+DEFAULT_EN_ROUTE_CANCEL_PLATFORM_RATE = 0.10
+DEFAULT_EN_ROUTE_CANCEL_GRACE_MINUTES = 3
+DEFAULT_EN_ROUTE_CANCEL_ETA_BUFFER_MINUTES = 15
+DEFAULT_EN_ROUTE_CANCEL_FALLBACK_ETA_MINUTES = 40
 MAX_DISPUTE_EVIDENCE_PHOTOS = 4
 MAX_DISPUTE_PHOTO_BYTES = 5 * 1024 * 1024  # 5 MiB
 DEFAULT_PRESIGNED_URL_TTL_SECONDS = 900
@@ -117,6 +125,161 @@ def windows_overlap(
     return start_a < (end_b + buf) and start_b < (end_a + buf)
 
 
+@dataclass(frozen=True, slots=True)
+class EnRouteCancellationEvaluation:
+    """Pure, deterministic evaluation of en-route cancellation fees and anti-gaming windows."""
+
+    fee_applies: bool
+    policy_reason: CancelPolicyReason
+    agreed_amount_kobo: int
+    refund_kobo: int
+    cancellation_fee_kobo: int
+    helper_compensation_kobo: int
+    platform_fee_kobo: int
+    grace_ends_at: datetime | None
+    free_cancel_at: datetime | None
+    message: str
+
+
+def evaluate_en_route_cancellation(
+    *,
+    booking_status: str,
+    actor_is_customer: bool,
+    agreed_amount_kobo: int,
+    en_route_at: datetime | None,
+    en_route_eta_seconds: float | None,
+    now_utc: datetime,
+    helper_rate: float = DEFAULT_EN_ROUTE_CANCEL_HELPER_RATE,
+    platform_rate: float = DEFAULT_EN_ROUTE_CANCEL_PLATFORM_RATE,
+    grace_minutes: int = DEFAULT_EN_ROUTE_CANCEL_GRACE_MINUTES,
+    eta_buffer_minutes: int = DEFAULT_EN_ROUTE_CANCEL_ETA_BUFFER_MINUTES,
+    fallback_eta_minutes: int = DEFAULT_EN_ROUTE_CANCEL_FALLBACK_ETA_MINUTES,
+) -> EnRouteCancellationEvaluation:
+    """Evaluate whether a cancellation triggers the 70/20/10 en-route fee split.
+
+    Anti-gaming triad rules (pure & side-effect-free):
+    1. Only customer-initiated cancellations of paid ``en_route`` bookings can incur a fee.
+    2. First ``grace_minutes`` (default 3m) after ``en_route_at`` are free (100% refund).
+    3. Past ``en_route_eta_seconds + eta_buffer_minutes`` (default ETA + 15m, or 40m fallback),
+       cancellation flips back to free (100% refund, ₦0 to helper) so stalling earns nothing.
+    """
+    amount = max(0, agreed_amount_kobo)
+    current = ensure_utc(now_utc)
+
+    if booking_status != "en_route":
+        return EnRouteCancellationEvaluation(
+            fee_applies=False,
+            policy_reason="not_en_route",
+            agreed_amount_kobo=amount,
+            refund_kobo=amount,
+            cancellation_fee_kobo=0,
+            helper_compensation_kobo=0,
+            platform_fee_kobo=0,
+            grace_ends_at=None,
+            free_cancel_at=None,
+            message="Free cancellation — full refund applies before your helper is on the way.",
+        )
+
+    if not actor_is_customer:
+        return EnRouteCancellationEvaluation(
+            fee_applies=False,
+            policy_reason="helper_cancelled",
+            agreed_amount_kobo=amount,
+            refund_kobo=amount,
+            cancellation_fee_kobo=0,
+            helper_compensation_kobo=0,
+            platform_fee_kobo=0,
+            grace_ends_at=None,
+            free_cancel_at=None,
+            message="Helper cancellation — customer receives a full 100% refund.",
+        )
+
+    if amount <= 0:
+        return EnRouteCancellationEvaluation(
+            fee_applies=False,
+            policy_reason="unpaid",
+            agreed_amount_kobo=0,
+            refund_kobo=0,
+            cancellation_fee_kobo=0,
+            helper_compensation_kobo=0,
+            platform_fee_kobo=0,
+            grace_ends_at=None,
+            free_cancel_at=None,
+            message="No paid escrow found — cancellation has no charge.",
+        )
+
+    started_en_route = ensure_utc(en_route_at) if en_route_at is not None else current
+    grace_seconds = max(0, grace_minutes) * 60.0
+    if en_route_eta_seconds is not None and en_route_eta_seconds > 0:
+        eta_deadline_seconds = en_route_eta_seconds + max(0, eta_buffer_minutes) * 60.0
+    else:
+        eta_deadline_seconds = max(1, fallback_eta_minutes) * 60.0
+
+    grace_ends_at = started_en_route + timedelta(seconds=grace_seconds)
+    free_cancel_at = started_en_route + timedelta(seconds=eta_deadline_seconds)
+    elapsed_seconds = max(0.0, (current - started_en_route).total_seconds())
+
+    if elapsed_seconds <= grace_seconds:
+        return EnRouteCancellationEvaluation(
+            fee_applies=False,
+            policy_reason="within_grace_window",
+            agreed_amount_kobo=amount,
+            refund_kobo=amount,
+            cancellation_fee_kobo=0,
+            helper_compensation_kobo=0,
+            platform_fee_kobo=0,
+            grace_ends_at=grace_ends_at,
+            free_cancel_at=free_cancel_at,
+            message=(
+                f"Free cancellation — you are within the {grace_minutes}-minute grace window "
+                "and will receive a 100% refund."
+            ),
+        )
+
+    if elapsed_seconds > eta_deadline_seconds:
+        return EnRouteCancellationEvaluation(
+            fee_applies=False,
+            policy_reason="eta_breached",
+            agreed_amount_kobo=amount,
+            refund_kobo=amount,
+            cancellation_fee_kobo=0,
+            helper_compensation_kobo=0,
+            platform_fee_kobo=0,
+            grace_ends_at=grace_ends_at,
+            free_cancel_at=free_cancel_at,
+            message=(
+                "Free cancellation — your helper is past the expected arrival window, "
+                "so you will receive a 100% refund."
+            ),
+        )
+
+    helper_comp_kobo = round(amount * helper_rate)
+    platform_fee_kobo = round(amount * platform_rate)
+    total_fee_kobo = min(amount, helper_comp_kobo + platform_fee_kobo)
+    refund_kobo = amount - total_fee_kobo
+    fee_pct = round((helper_rate + platform_rate) * 100)
+    helper_pct = round(helper_rate * 100)
+    platform_pct = round(platform_rate * 100)
+    refund_pct = max(0, 100 - fee_pct)
+
+    return EnRouteCancellationEvaluation(
+        fee_applies=True,
+        policy_reason="en_route_cancellation_fee",
+        agreed_amount_kobo=amount,
+        refund_kobo=refund_kobo,
+        cancellation_fee_kobo=total_fee_kobo,
+        helper_compensation_kobo=helper_comp_kobo,
+        platform_fee_kobo=platform_fee_kobo,
+        grace_ends_at=grace_ends_at,
+        free_cancel_at=free_cancel_at,
+        message=(
+            f"Your helper is already on the way. Cancelling now incurs a {fee_pct}% fee "
+            f"({helper_pct}% helper compensation, {platform_pct}% platform fee). "
+            f"You will be refunded {refund_pct}% immediately."
+        ),
+    )
+
+
 class BookingService:
     """Business logic for booking creation, matching, and state transitions."""
 
@@ -131,6 +294,11 @@ class BookingService:
         storage_backend: StorageBackend | None = None,
         no_show_grace_minutes: int = DEFAULT_NO_SHOW_GRACE_MINUTES,
         presigned_url_expire_seconds: int = DEFAULT_PRESIGNED_URL_TTL_SECONDS,
+        en_route_cancel_helper_rate: float = DEFAULT_EN_ROUTE_CANCEL_HELPER_RATE,
+        en_route_cancel_platform_rate: float = DEFAULT_EN_ROUTE_CANCEL_PLATFORM_RATE,
+        en_route_cancel_grace_minutes: int = DEFAULT_EN_ROUTE_CANCEL_GRACE_MINUTES,
+        en_route_cancel_eta_buffer_minutes: int = DEFAULT_EN_ROUTE_CANCEL_ETA_BUFFER_MINUTES,
+        en_route_cancel_fallback_eta_minutes: int = DEFAULT_EN_ROUTE_CANCEL_FALLBACK_ETA_MINUTES,
     ) -> None:
         self._db = db
         self._push = push_provider
@@ -141,6 +309,11 @@ class BookingService:
         self._storage = storage_backend
         self._no_show_grace_minutes = no_show_grace_minutes
         self._presigned_url_expire_seconds = presigned_url_expire_seconds
+        self._en_route_cancel_helper_rate = en_route_cancel_helper_rate
+        self._en_route_cancel_platform_rate = en_route_cancel_platform_rate
+        self._en_route_cancel_grace_minutes = en_route_cancel_grace_minutes
+        self._en_route_cancel_eta_buffer_minutes = en_route_cancel_eta_buffer_minutes
+        self._en_route_cancel_fallback_eta_minutes = en_route_cancel_fallback_eta_minutes
 
     # ─── Helpers ──────────────────────────────────────────────────────────────
 
@@ -302,6 +475,7 @@ class BookingService:
             cancelled_by=booking.cancelled_by,
             accepted_at=booking.accepted_at,
             en_route_at=booking.en_route_at,
+            en_route_eta_seconds=getattr(booking, "en_route_eta_seconds", None),
             started_at=booking.started_at,
             helper_completed_at=booking.helper_completed_at,
             completed_at=booking.completed_at,
@@ -1530,7 +1704,7 @@ class BookingService:
 
         if latitude is not None and longitude is not None and self._tracking_lifecycle is not None:
             try:
-                await self._tracking_lifecycle.on_booking_entered_en_route(
+                eta_seconds = await self._tracking_lifecycle.on_booking_entered_en_route(
                     booking.id,
                     latitude=latitude,
                     longitude=longitude,
@@ -1538,6 +1712,14 @@ class BookingService:
                     dest_latitude=booking.latitude,
                     dest_longitude=booking.longitude,
                 )
+                if (
+                    isinstance(eta_seconds, (int, float))
+                    and not isinstance(eta_seconds, bool)
+                    and eta_seconds > 0
+                ):
+                    booking.en_route_eta_seconds = float(eta_seconds)
+                    await self._db.commit()
+                    await self._db.refresh(booking)
             except Exception as exc:
                 logger.warning(
                     "booking_tracking_seed_failed",
@@ -1951,12 +2133,90 @@ class BookingService:
             raise DisputeNotFoundError(context={"booking_id": str(booking_id)})
         return await self._to_dispute_response(dispute)
 
+    async def preview_cancellation(
+        self,
+        booking_id: uuid.UUID,
+        actor_id: uuid.UUID,
+        *,
+        now_utc: datetime | None = None,
+    ) -> CancellationPreviewResponse:
+        """Preview exact cancellation eligibility, fees, and refund split before confirming."""
+        await self._get_active_user(actor_id)
+        booking = await self._get_booking(booking_id)
+
+        if actor_id not in {booking.customer_id, booking.helper_id}:
+            raise ForbiddenError(
+                detail="Only the customer or assigned helper can view cancellation details.",
+                context={"booking_id": str(booking_id), "user_id": str(actor_id)},
+            )
+
+        current = ensure_utc(now_utc) if now_utc is not None else datetime.now(UTC)
+        cancellable = booking.can_transition_to("cancelled")
+        actor_is_customer = actor_id == booking.customer_id
+
+        agreed_amount_kobo = 0
+        paid_res = await self._db.execute(
+            select(Payment.amount_kobo).where(
+                Payment.booking_id == booking.id,
+                Payment.status == "paid",
+            )
+        )
+        paid_amount_raw: object = paid_res.scalar_one_or_none()
+        if isinstance(paid_amount_raw, int) and paid_amount_raw > 0:
+            agreed_amount_kobo = paid_amount_raw
+        elif booking.agreed_price is not None and booking.agreed_price > 0:
+            agreed_amount_kobo = round(booking.agreed_price * 100)
+
+        evaluation = evaluate_en_route_cancellation(
+            booking_status=booking.status,
+            actor_is_customer=actor_is_customer,
+            agreed_amount_kobo=agreed_amount_kobo,
+            en_route_at=booking.en_route_at,
+            en_route_eta_seconds=getattr(booking, "en_route_eta_seconds", None),
+            now_utc=current,
+            helper_rate=self._en_route_cancel_helper_rate,
+            platform_rate=self._en_route_cancel_platform_rate,
+            grace_minutes=self._en_route_cancel_grace_minutes,
+            eta_buffer_minutes=self._en_route_cancel_eta_buffer_minutes,
+            fallback_eta_minutes=self._en_route_cancel_fallback_eta_minutes,
+        )
+
+        message = evaluation.message
+        if not cancellable:
+            message = (
+                f"This booking is in '{booking.status}' status and can no longer be cancelled."
+            )
+
+        return CancellationPreviewResponse(
+            booking_id=booking.id,
+            status=cast(BookingStatus, booking.status),
+            cancellable=cancellable,
+            fee_applies=evaluation.fee_applies if cancellable else False,
+            policy_reason=evaluation.policy_reason,
+            agreed_amount_kobo=evaluation.agreed_amount_kobo,
+            agreed_amount_ngn=round(evaluation.agreed_amount_kobo / 100.0, 2),
+            refund_kobo=evaluation.refund_kobo,
+            refund_ngn=round(evaluation.refund_kobo / 100.0, 2),
+            cancellation_fee_kobo=evaluation.cancellation_fee_kobo,
+            cancellation_fee_ngn=round(evaluation.cancellation_fee_kobo / 100.0, 2),
+            helper_compensation_kobo=evaluation.helper_compensation_kobo,
+            helper_compensation_ngn=round(evaluation.helper_compensation_kobo / 100.0, 2),
+            platform_fee_kobo=evaluation.platform_fee_kobo,
+            platform_fee_ngn=round(evaluation.platform_fee_kobo / 100.0, 2),
+            helper_rate=self._en_route_cancel_helper_rate,
+            platform_rate=self._en_route_cancel_platform_rate,
+            grace_ends_at=evaluation.grace_ends_at,
+            free_cancel_at=evaluation.free_cancel_at,
+            message=message,
+        )
+
     async def cancel_booking(
         self,
         booking_id: uuid.UUID,
         actor_id: uuid.UUID,
         *,
         reason: str | None = None,
+        now_utc: datetime | None = None,
     ) -> BookingResponse:
         """Cancel a booking from a cancellable state (customer or assigned helper)."""
         await self._get_active_user(actor_id)
@@ -1969,7 +2229,40 @@ class BookingService:
             )
         self._assert_transition(booking, "cancelled")
 
-        now = datetime.now(UTC)
+        previous_status = booking.status
+        actor_is_customer = actor_id == booking.customer_id
+        now = ensure_utc(now_utc) if now_utc is not None else datetime.now(UTC)
+
+        en_route_eval: EnRouteCancellationEvaluation | None = None
+        if previous_status == "en_route":
+            agreed_amount_kobo = 0
+            if self._payment_service is not None:
+                paid_res = await self._db.execute(
+                    select(Payment.amount_kobo).where(
+                        Payment.booking_id == booking.id,
+                        Payment.status == "paid",
+                    )
+                )
+                paid_amount_raw: object = paid_res.scalar_one_or_none()
+                if isinstance(paid_amount_raw, int) and paid_amount_raw > 0:
+                    agreed_amount_kobo = paid_amount_raw
+            if agreed_amount_kobo == 0 and booking.agreed_price is not None:
+                agreed_amount_kobo = round(booking.agreed_price * 100)
+
+            en_route_eval = evaluate_en_route_cancellation(
+                booking_status=previous_status,
+                actor_is_customer=actor_is_customer,
+                agreed_amount_kobo=agreed_amount_kobo,
+                en_route_at=booking.en_route_at,
+                en_route_eta_seconds=getattr(booking, "en_route_eta_seconds", None),
+                now_utc=now,
+                helper_rate=self._en_route_cancel_helper_rate,
+                platform_rate=self._en_route_cancel_platform_rate,
+                grace_minutes=self._en_route_cancel_grace_minutes,
+                eta_buffer_minutes=self._en_route_cancel_eta_buffer_minutes,
+                fallback_eta_minutes=self._en_route_cancel_fallback_eta_minutes,
+            )
+
         booking.status = "cancelled"
         booking.cancellation_reason = reason
         booking.cancelled_by = actor_id
@@ -1979,14 +2272,62 @@ class BookingService:
                 offer.responded_at = now
 
         await self._db.commit()
+
+        if previous_status == "en_route" and self._tracking_lifecycle is not None:
+            try:
+                await self._tracking_lifecycle.on_booking_left_en_route(
+                    booking.id,
+                    reason="cancelled",
+                )
+            except Exception as exc:
+                logger.warning(
+                    "booking_cancel_tracking_teardown_failed",
+                    booking_id=str(booking.id),
+                    error=str(exc),
+                )
+
+        settled_compensation = False
         if self._payment_service is not None:
-            await self._payment_service.refund_booking_payment_if_paid(booking.id)
+            if en_route_eval is not None and en_route_eval.fee_applies:
+                settled = await self._payment_service.settle_en_route_cancellation(
+                    booking,
+                    refund_kobo=en_route_eval.refund_kobo,
+                    helper_compensation_kobo=en_route_eval.helper_compensation_kobo,
+                    platform_fee_kobo=en_route_eval.platform_fee_kobo,
+                    now_utc=now,
+                )
+                settled_compensation = settled is not None
+            else:
+                await self._payment_service.refund_booking_payment_if_paid(booking.id)
         await self._db.refresh(booking)
 
-        counterparty_id = (
-            booking.helper_id if actor_id == booking.customer_id else booking.customer_id
-        )
-        if counterparty_id is not None:
+        counterparty_id = booking.helper_id if actor_is_customer else booking.customer_id
+        if settled_compensation and en_route_eval is not None and booking.helper_id is not None:
+            comp_ngn = round(en_route_eval.helper_compensation_kobo / 100.0, 2)
+            refund_ngn = round(en_route_eval.refund_kobo / 100.0, 2)
+            fee_ngn = round(en_route_eval.cancellation_fee_kobo / 100.0, 2)
+            await self._notify_user_event(
+                user_id=booking.helper_id,
+                booking_id=booking.id,
+                event_type="booking.cancelled",
+                title="Booking Cancelled — Compensation Queued",
+                body=(
+                    f"The customer cancelled the {booking.category.name} booking while you were "
+                    f"en route. NGN {comp_ngn:,.2f} travel compensation has been queued for payout."
+                ),
+            )
+            await self._notify_user_event(
+                user_id=booking.customer_id,
+                booking_id=booking.id,
+                event_type="booking.cancelled",
+                title="Booking Cancelled — 70% Refund Initiated",
+                body=(
+                    f"Your {booking.category.name} booking was cancelled while your helper was "
+                    f"en route. NGN {refund_ngn:,.2f} is being refunded "
+                    f"(NGN {fee_ngn:,.2f} cancellation fee applied)."
+                ),
+            )
+        elif counterparty_id is not None:
             reason_suffix = (
                 f" Reason: {booking.cancellation_reason}" if booking.cancellation_reason else ""
             )
@@ -2005,6 +2346,11 @@ class BookingService:
             "booking_cancelled",
             booking_id=str(booking.id),
             cancelled_by=str(actor_id),
+            previous_status=previous_status,
+            policy_reason=(
+                en_route_eval.policy_reason if en_route_eval is not None else "not_en_route"
+            ),
+            fee_applied=settled_compensation,
         )
         return self._to_booking_response(booking)
 

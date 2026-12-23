@@ -663,12 +663,26 @@ async def test_set_availability_and_wat_earnings_and_stats() -> None:
         payment_id=uuid.uuid4(),
         booking_id=uuid.uuid4(),
         helper_id=helper.id,
+        payout_type="job_settlement",
         recipient_code="RCP_1",
         amount_kobo=300_000,
         transfer_reference="UHP-4",
         status="success",
         settled_at=datetime(2026, 11, 10, 12, 0, tzinfo=UTC),
         created_at=datetime(2026, 11, 10, 11, 55, tzinfo=UTC),
+    )
+    p_comp_today = Payout(
+        id=uuid.uuid4(),
+        payment_id=uuid.uuid4(),
+        booking_id=uuid.uuid4(),
+        helper_id=helper.id,
+        payout_type="cancellation_compensation",
+        recipient_code="RCP_1",
+        amount_kobo=300_000,
+        transfer_reference="UHC-1",
+        status="pending",
+        settled_at=None,
+        created_at=datetime(2026, 12, 22, 9, 0, tzinfo=UTC),
     )
 
     escrow_res = MagicMock()
@@ -679,18 +693,23 @@ async def test_set_availability_and_wat_earnings_and_stats() -> None:
         side_effect=[
             _scalar_result(helper),
             _scalar_result(profile),
-            _scalars_all_result([p_today, p_this_week, p_this_month, p_older]),
+            _scalars_all_result([p_today, p_this_week, p_this_month, p_older, p_comp_today]),
             escrow_res,
         ]
     )
     earnings = await HelperService(db=db_earn).get_my_earnings(helper.id, now_utc=now_utc)
     assert earnings.timezone == "Africa/Lagos"
     assert earnings.today.settled_kobo == 900_000
-    assert earnings.today.pending_kobo == 0
+    assert earnings.today.pending_kobo == 300_000
+    # Compensation adds to earnings money but MUST NOT inflate completed job counts!
+    assert earnings.today.jobs_count == 1
     assert earnings.this_week.settled_kobo == 900_000
-    assert earnings.this_week.pending_kobo == 450_000
+    assert earnings.this_week.pending_kobo == 750_000
+    assert earnings.this_week.jobs_count == 2
     assert earnings.this_month.settled_kobo == 1_400_000
+    assert earnings.this_month.jobs_count == 3
     assert earnings.all_time.settled_kobo == 1_700_000
+    assert earnings.all_time.jobs_count == 4
     assert earnings.awaiting_confirmation_kobo == 1_350_000
     assert earnings.awaiting_confirmation_ngn == 13500.0
     assert earnings.awaiting_confirmation_count == 2

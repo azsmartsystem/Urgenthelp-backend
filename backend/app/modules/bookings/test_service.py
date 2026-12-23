@@ -247,7 +247,7 @@ def test_booking_state_machine_transitions() -> None:
 
     b.status = "en_route"
     assert b.can_transition_to("in_progress")
-    assert not b.can_transition_to("cancelled")
+    assert b.can_transition_to("cancelled")
 
     b.status = "in_progress"
     assert b.can_transition_to("awaiting_confirmation")
@@ -2079,3 +2079,251 @@ async def test_mark_en_route_is_idempotent_when_already_en_route_and_rejects_oth
             db=db_invalid,
             push_provider=MockPushProvider(),
         ).mark_en_route(in_progress.id, helper.id)
+
+
+# ─── En-Route Cancellation & Anti-Gaming Triad Tests ─────────────────────────
+
+
+def test_evaluate_en_route_cancellation_triad_rules() -> None:
+    from app.modules.bookings.service import evaluate_en_route_cancellation
+
+    en_route_at = datetime(2026, 12, 23, 12, 0, tzinfo=UTC)
+    amount_kobo = 1_500_000  # ₦15,000
+
+    # 1. Non-en_route booking -> free 100% refund
+    non_en_route = evaluate_en_route_cancellation(
+        booking_status="accepted",
+        actor_is_customer=True,
+        agreed_amount_kobo=amount_kobo,
+        en_route_at=None,
+        en_route_eta_seconds=None,
+        now_utc=en_route_at,
+    )
+    assert non_en_route.fee_applies is False
+    assert non_en_route.policy_reason == "not_en_route"
+    assert non_en_route.refund_kobo == amount_kobo
+
+    # 2. Helper cancels while en_route -> free 100% refund, ₦0 compensation
+    helper_cancel = evaluate_en_route_cancellation(
+        booking_status="en_route",
+        actor_is_customer=False,
+        agreed_amount_kobo=amount_kobo,
+        en_route_at=en_route_at,
+        en_route_eta_seconds=1200.0,
+        now_utc=en_route_at + timedelta(minutes=10),
+    )
+    assert helper_cancel.fee_applies is False
+    assert helper_cancel.policy_reason == "helper_cancelled"
+    assert helper_cancel.helper_compensation_kobo == 0
+    assert helper_cancel.refund_kobo == amount_kobo
+
+    # 3. Within 3-minute grace window -> free 100% refund
+    in_grace = evaluate_en_route_cancellation(
+        booking_status="en_route",
+        actor_is_customer=True,
+        agreed_amount_kobo=amount_kobo,
+        en_route_at=en_route_at,
+        en_route_eta_seconds=1200.0,
+        now_utc=en_route_at + timedelta(minutes=2, seconds=30),
+    )
+    assert in_grace.fee_applies is False
+    assert in_grace.policy_reason == "within_grace_window"
+    assert in_grace.refund_kobo == amount_kobo
+
+    # 4. Active en-route window -> 70% refund / 20% helper / 10% platform
+    active = evaluate_en_route_cancellation(
+        booking_status="en_route",
+        actor_is_customer=True,
+        agreed_amount_kobo=amount_kobo,
+        en_route_at=en_route_at,
+        en_route_eta_seconds=1200.0,  # 20m ETA -> deadline 35m
+        now_utc=en_route_at + timedelta(minutes=10),
+    )
+    assert active.fee_applies is True
+    assert active.policy_reason == "en_route_cancellation_fee"
+    assert active.refund_kobo == 1_050_000  # ₦10,500
+    assert active.helper_compensation_kobo == 300_000  # ₦3,000
+    assert active.platform_fee_kobo == 150_000  # ₦1,500
+    assert active.cancellation_fee_kobo == 450_000  # ₦4,500
+
+    # 5. ETA breached (20m ETA + 15m buffer = 35m; at 36m) -> free 100%, ₦0 helper
+    breached = evaluate_en_route_cancellation(
+        booking_status="en_route",
+        actor_is_customer=True,
+        agreed_amount_kobo=amount_kobo,
+        en_route_at=en_route_at,
+        en_route_eta_seconds=1200.0,
+        now_utc=en_route_at + timedelta(minutes=36),
+    )
+    assert breached.fee_applies is False
+    assert breached.policy_reason == "eta_breached"
+    assert breached.helper_compensation_kobo == 0
+    assert breached.refund_kobo == amount_kobo
+
+    # 6. Fallback 40m ETA breach when no OSRM ETA was recorded
+    fallback_breached = evaluate_en_route_cancellation(
+        booking_status="en_route",
+        actor_is_customer=True,
+        agreed_amount_kobo=amount_kobo,
+        en_route_at=en_route_at,
+        en_route_eta_seconds=None,
+        now_utc=en_route_at + timedelta(minutes=41),
+    )
+    assert fallback_breached.fee_applies is False
+    assert fallback_breached.policy_reason == "eta_breached"
+
+
+@pytest.mark.asyncio
+async def test_preview_and_cancel_en_route_booking_70_20_10_split() -> None:
+    customer = _make_user(role="customer")
+    helper = _make_user(role="helper")
+    cat = _make_category(name="Plumbing", slug="plumbing")
+    en_route_at = datetime(2026, 12, 23, 12, 0, tzinfo=UTC)
+    now = en_route_at + timedelta(minutes=12)
+
+    booking = _make_booking(
+        customer,
+        cat,
+        status="en_route",
+        helper_id=helper.id,
+    )
+    booking.agreed_price = 15_000.0
+    booking.en_route_at = en_route_at
+    booking.en_route_eta_seconds = 1200.0  # 20m
+
+    # 1. Server-authoritative preview shows 70/20/10 breakdown
+    db_preview = AsyncMock()
+    db_preview.execute = AsyncMock(
+        side_effect=[
+            _scalar_result(customer),
+            _scalar_result(booking),
+            _scalar_result(1_500_000),
+        ]
+    )
+    preview = await BookingService(
+        db=db_preview,
+        push_provider=MockPushProvider(),
+    ).preview_cancellation(booking.id, customer.id, now_utc=now)
+    assert preview.cancellable is True
+    assert preview.fee_applies is True
+    assert preview.policy_reason == "en_route_cancellation_fee"
+    assert preview.refund_ngn == 10_500.0
+    assert preview.helper_compensation_ngn == 3_000.0
+    assert preview.platform_fee_ngn == 1_500.0
+    assert preview.cancellation_fee_ngn == 4_500.0
+
+    # 2. Executing cancel tears down tracking, settles 70/20/10, notifies both parties
+    db_cancel = AsyncMock()
+    db_cancel.execute = AsyncMock(
+        side_effect=[
+            _scalar_result(customer),
+            _scalar_result(booking),
+            _scalar_result(1_500_000),
+        ]
+    )
+    payment_svc = AsyncMock()
+    payment_svc.settle_en_route_cancellation = AsyncMock(return_value=(MagicMock(), MagicMock()))
+    tracking_hook = AsyncMock()
+    notif_svc = AsyncMock()
+
+    res = await BookingService(
+        db=db_cancel,
+        push_provider=MockPushProvider(),
+        payment_service=payment_svc,
+        tracking_lifecycle=tracking_hook,
+        notification_service=notif_svc,
+    ).cancel_booking(booking.id, customer.id, reason="Change of plans", now_utc=now)
+
+    assert res.status == "cancelled"
+    assert res.cancelled_by == customer.id
+    tracking_hook.on_booking_left_en_route.assert_awaited_once_with(
+        booking.id,
+        reason="cancelled",
+    )
+    payment_svc.settle_en_route_cancellation.assert_awaited_once_with(
+        booking,
+        refund_kobo=1_050_000,
+        helper_compensation_kobo=300_000,
+        platform_fee_kobo=150_000,
+        now_utc=now,
+    )
+    payment_svc.refund_booking_payment_if_paid.assert_not_awaited()
+    assert notif_svc.notify_user.await_count == 2
+    helper_call = notif_svc.notify_user.await_args_list[0].kwargs
+    assert helper_call["user_id"] == helper.id
+    assert "3,000.00" in helper_call["body"]
+    customer_call = notif_svc.notify_user.await_args_list[1].kwargs
+    assert customer_call["user_id"] == customer.id
+    assert "10,500.00" in customer_call["body"]
+
+
+@pytest.mark.asyncio
+async def test_cancel_en_route_free_on_eta_breach_or_helper_cancel() -> None:
+    customer = _make_user(role="customer")
+    helper = _make_user(role="helper")
+    cat = _make_category(name="Electrical", slug="electrical")
+    en_route_at = datetime(2026, 12, 23, 12, 0, tzinfo=UTC)
+
+    # 1. Customer cancels after ETA + 15m -> 100% refund, no compensation
+    booking_late = _make_booking(
+        customer,
+        cat,
+        status="en_route",
+        helper_id=helper.id,
+    )
+    booking_late.agreed_price = 15_000.0
+    booking_late.en_route_at = en_route_at
+    booking_late.en_route_eta_seconds = 900.0  # 15m ETA -> free after 30m
+
+    db_late = AsyncMock()
+    db_late.execute = AsyncMock(
+        side_effect=[
+            _scalar_result(customer),
+            _scalar_result(booking_late),
+            _scalar_result(1_500_000),
+        ]
+    )
+    pay_late = AsyncMock()
+    await BookingService(
+        db=db_late,
+        push_provider=MockPushProvider(),
+        payment_service=pay_late,
+    ).cancel_booking(
+        booking_late.id,
+        customer.id,
+        now_utc=en_route_at + timedelta(minutes=35),
+    )
+    pay_late.settle_en_route_cancellation.assert_not_awaited()
+    pay_late.refund_booking_payment_if_paid.assert_awaited_once_with(booking_late.id)
+
+    # 2. Helper cancels while en_route -> 100% refund to customer, no compensation
+    booking_helper_cancel = _make_booking(
+        customer,
+        cat,
+        status="en_route",
+        helper_id=helper.id,
+    )
+    booking_helper_cancel.agreed_price = 15_000.0
+    booking_helper_cancel.en_route_at = en_route_at
+    booking_helper_cancel.en_route_eta_seconds = 1200.0
+
+    db_helper = AsyncMock()
+    db_helper.execute = AsyncMock(
+        side_effect=[
+            _scalar_result(helper),
+            _scalar_result(booking_helper_cancel),
+            _scalar_result(1_500_000),
+        ]
+    )
+    pay_helper = AsyncMock()
+    await BookingService(
+        db=db_helper,
+        push_provider=MockPushProvider(),
+        payment_service=pay_helper,
+    ).cancel_booking(
+        booking_helper_cancel.id,
+        helper.id,
+        now_utc=en_route_at + timedelta(minutes=10),
+    )
+    pay_helper.settle_en_route_cancellation.assert_not_awaited()
+    pay_helper.refund_booking_payment_if_paid.assert_awaited_once_with(booking_helper_cancel.id)

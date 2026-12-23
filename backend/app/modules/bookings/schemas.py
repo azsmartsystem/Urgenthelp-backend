@@ -30,6 +30,14 @@ OfferStatus = Literal[
     "no_show",
 ]
 DisputeStatus = Literal["open", "resolved_completed", "resolved_cancelled"]
+CancelPolicyReason = Literal[
+    "not_en_route",
+    "helper_cancelled",
+    "within_grace_window",
+    "eta_breached",
+    "en_route_cancellation_fee",
+    "unpaid",
+]
 PriceConfidence = Literal["high", "medium", "low"]
 BookingSortBy = Literal["scheduled_at", "created_at"]
 SortOrder = Literal["asc", "desc"]
@@ -336,6 +344,7 @@ class BookingResponse(AppBaseModel):
     cancelled_by: uuid.UUID | None = None
     accepted_at: datetime | None = None
     en_route_at: datetime | None = None
+    en_route_eta_seconds: float | None = None
     started_at: datetime | None = None
     helper_completed_at: datetime | None = None
     completed_at: datetime | None = None
@@ -384,6 +393,31 @@ class MatchBookingResponse(AppBaseModel):
     notified_count: int
     candidates: list[MatchCandidateSchema]
     offers: list[BookingOfferSummary] = Field(default_factory=list)
+
+
+class CancellationPreviewResponse(AppBaseModel):
+    """Server-authoritative cancellation fee and refund preview for a booking."""
+
+    booking_id: uuid.UUID
+    status: BookingStatus
+    cancellable: bool
+    fee_applies: bool
+    policy_reason: CancelPolicyReason
+    agreed_amount_kobo: int
+    agreed_amount_ngn: float
+    refund_kobo: int
+    refund_ngn: float
+    cancellation_fee_kobo: int
+    cancellation_fee_ngn: float
+    helper_compensation_kobo: int
+    helper_compensation_ngn: float
+    platform_fee_kobo: int
+    platform_fee_ngn: float
+    helper_rate: float
+    platform_rate: float
+    grace_ends_at: datetime | None = None
+    free_cancel_at: datetime | None = None
+    message: str
 
 
 class PaginatedBookingsResponse(AppBaseModel):

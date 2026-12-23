@@ -116,8 +116,8 @@ class TrackingLifecycleHook(Protocol):
         accuracy_m: float | None = None,
         dest_latitude: float | None = None,
         dest_longitude: float | None = None,
-    ) -> None:
-        """Seed Redis location/route snapshot and broadcast initial helper position."""
+    ) -> float | None:
+        """Seed Redis location/route snapshot and return initial ETA in seconds if known."""
         ...
 
     async def on_booking_left_en_route(
@@ -174,7 +174,7 @@ class RedisTrackingLifecycleHook:
         accuracy_m: float | None = None,
         dest_latitude: float | None = None,
         dest_longitude: float | None = None,
-    ) -> None:
+    ) -> float | None:
         """Seed Redis location (and initial route when available) on ``en_route`` entry."""
         now_utc = datetime.now(UTC)
         state = CachedLocationState(
@@ -190,6 +190,7 @@ class RedisTrackingLifecycleHook:
             redis_client=self._redis,
         )
 
+        eta_seconds: float | None = None
         if self._routing is not None and dest_latitude is not None and dest_longitude is not None:
             try:
                 route_result = await self._routing.get_route(
@@ -198,6 +199,7 @@ class RedisTrackingLifecycleHook:
                     dest_lat=dest_latitude,
                     dest_lng=dest_longitude,
                 )
+                eta_seconds = route_result.duration_seconds
                 route_state = CachedRouteState(
                     geometry=route_result.geometry,
                     distance_meters=route_result.distance_meters,
@@ -222,7 +224,9 @@ class RedisTrackingLifecycleHook:
         logger.info(
             "tracking_seeded_on_en_route",
             booking_id=str(booking_id),
+            eta_seconds=eta_seconds,
         )
+        return eta_seconds
 
     async def on_booking_left_en_route(
         self,

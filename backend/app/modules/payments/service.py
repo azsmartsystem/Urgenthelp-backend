@@ -5,7 +5,7 @@ No HTTP awareness here. Receives typed inputs, returns typed outputs.
 
 import json
 import uuid
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import cast
 
 import redis.asyncio as aioredis
@@ -45,6 +45,7 @@ from app.modules.payments.schemas import (
     PaymentStatus,
     PayoutResponse,
     PayoutStatus,
+    PayoutType,
     SetHelperBankAccountRequest,
     WebhookAckResponse,
 )
@@ -76,6 +77,8 @@ class PaymentService:
         banks_cache_ttl_seconds: int = 86_400,
         notification_service: NotificationService | None = None,
         mock_transfers: bool = False,
+        compensation_delay_hours: int = 2,
+        compensation_monthly_cap: int = 2,
     ) -> None:
         self._db = db
         self._gateway = gateway
@@ -86,6 +89,8 @@ class PaymentService:
         self._banks_cache_ttl_seconds = banks_cache_ttl_seconds
         self._notification_service = notification_service
         self._mock_transfers = mock_transfers
+        self._compensation_delay_hours = compensation_delay_hours
+        self._compensation_monthly_cap = compensation_monthly_cap
 
     async def _notify_payment_received(self, payment: Payment) -> None:
         if self._notification_service is None:
@@ -191,6 +196,8 @@ class PaymentService:
             total_charged_kobo=payment.total_charged_kobo,
             platform_commission_kobo=payment.platform_commission_kobo,
             helper_payout_kobo=payment.helper_payout_kobo,
+            refunded_amount_kobo=int(payment.refunded_amount_kobo or 0),
+            cancellation_fee_kobo=int(payment.cancellation_fee_kobo or 0),
             authorization_url=payment.authorization_url,
             gateway_reference=payment.gateway_reference,
             paid_at=payment.paid_at,
@@ -201,16 +208,20 @@ class PaymentService:
 
     @staticmethod
     def _to_payout_response(payout: Payout) -> PayoutResponse:
+        raw_type = payout.payout_type or "job_settlement"
         return PayoutResponse(
             id=payout.id,
             payment_id=payout.payment_id,
             booking_id=payout.booking_id,
             helper_id=payout.helper_id,
+            payout_type=cast(PayoutType, raw_type),
             amount_kobo=payout.amount_kobo,
             amount_ngn=round(payout.amount_kobo / 100.0, 2),
             transfer_reference=payout.transfer_reference,
             transfer_code=payout.transfer_code,
             status=cast(PayoutStatus, payout.status),
+            scheduled_release_at=payout.scheduled_release_at,
+            requires_review=bool(payout.requires_review),
             failure_reason=payout.failure_reason,
             settled_at=payout.settled_at,
             created_at=payout.created_at,
@@ -576,8 +587,23 @@ class PaymentService:
             return False
         if payment.status == "refunded":
             return True
+        if (
+            payment.status == "partially_refunded"
+            and int(payment.refunded_amount_kobo or 0) < payment.amount_kobo
+        ):
+            if payment.refunded_at is None:
+                payment.refunded_at = datetime.now(UTC)
+                await self._db.commit()
+            logger.info(
+                "paystack_partial_refund_confirmed",
+                payment_id=str(payment.id),
+                reference=ref,
+                refunded_amount_kobo=int(payment.refunded_amount_kobo or 0),
+            )
+            return True
 
         payment.status = "refunded"
+        payment.refunded_amount_kobo = payment.amount_kobo
         payment.refunded_at = datetime.now(UTC)
         await self._db.commit()
         logger.info("paystack_refund_confirmed", payment_id=str(payment.id), reference=ref)
@@ -664,10 +690,13 @@ class PaymentService:
             payment_id=payment.id,
             booking_id=booking.id,
             helper_id=booking.helper_id,
+            payout_type="job_settlement",
             recipient_code=profile.paystack_recipient_code,
             amount_kobo=payment.helper_payout_kobo,
             transfer_reference=transfer_ref,
             status="pending",
+            scheduled_release_at=None,
+            requires_review=False,
         )
         self._db.add(payout)
         await self._db.commit()
@@ -836,6 +865,8 @@ class PaymentService:
             amount_kobo=payment.amount_kobo,
         )
         payment.status = "refunded"
+        payment.refunded_amount_kobo = payment.amount_kobo
+        payment.cancellation_fee_kobo = 0
         payment.refunded_at = datetime.now(UTC)
         await self._db.commit()
         await self._db.refresh(payment)
@@ -847,6 +878,203 @@ class PaymentService:
             amount_kobo=payment.amount_kobo,
         )
         return self._to_payment_detail(payment)
+
+    async def settle_en_route_cancellation(
+        self,
+        booking: Booking,
+        *,
+        refund_kobo: int,
+        helper_compensation_kobo: int,
+        platform_fee_kobo: int,
+        now_utc: datetime | None = None,
+    ) -> tuple[PaymentDetailResponse, PayoutResponse | None] | None:
+        """Issue swift 70% customer refund and queue 20% helper compensation for DB sweep.
+
+        Enforces the anti-gaming monthly auto-payout cap: once a helper reaches
+        ``compensation_monthly_cap`` compensations in a rolling 30-day window,
+        additional compensations are flagged ``requires_review=True`` so the sweep
+        holds them for admin verification while the customer still gets their refund.
+        """
+        res = await self._db.execute(
+            select(Payment)
+            .where(Payment.booking_id == booking.id, Payment.status == "paid")
+            .with_for_update()
+        )
+        payment = res.scalar_one_or_none()
+        if payment is None:
+            return None
+
+        current = now_utc or datetime.now(UTC)
+        total_fee_kobo = helper_compensation_kobo + platform_fee_kobo
+        if refund_kobo + total_fee_kobo != payment.amount_kobo:
+            refund_kobo = max(0, payment.amount_kobo - total_fee_kobo)
+
+        if refund_kobo > 0:
+            await self._gateway.refund_transaction(
+                transaction_reference=payment.reference,
+                amount_kobo=refund_kobo,
+            )
+
+        payment.status = "partially_refunded"
+        payment.refunded_amount_kobo = refund_kobo
+        payment.cancellation_fee_kobo = total_fee_kobo
+        payment.platform_commission_kobo = platform_fee_kobo
+        payment.helper_payout_kobo = helper_compensation_kobo
+        payment.refunded_at = current
+
+        payout_resp: PayoutResponse | None = None
+        if helper_compensation_kobo > 0 and booking.helper_id is not None:
+            existing_res = await self._db.execute(
+                select(Payout).where(Payout.booking_id == booking.id)
+            )
+            existing = existing_res.scalar_one_or_none()
+            if existing is not None:
+                payout_resp = self._to_payout_response(existing)
+            else:
+                profile_res = await self._db.execute(
+                    select(HelperProfile).where(HelperProfile.user_id == booking.helper_id)
+                )
+                profile = profile_res.scalar_one_or_none()
+                recipient_code = (
+                    profile.paystack_recipient_code
+                    if profile is not None and profile.paystack_recipient_code
+                    else None
+                )
+                if recipient_code is not None:
+                    cap_cutoff = current - timedelta(days=30)
+                    cap_res = await self._db.execute(
+                        select(func.count(Payout.id)).where(
+                            Payout.helper_id == booking.helper_id,
+                            Payout.payout_type == "cancellation_compensation",
+                            Payout.status != "failed",
+                            Payout.created_at >= cap_cutoff,
+                        )
+                    )
+                    recent_comp_count = int(cap_res.scalar_one() or 0)
+                    requires_review = recent_comp_count >= self._compensation_monthly_cap
+
+                    scheduled_at = current + timedelta(hours=self._compensation_delay_hours)
+                    transfer_ref = f"UHC-{booking.id.hex[:8]}-{uuid.uuid4().hex[:10]}"
+                    payout = Payout(
+                        payment_id=payment.id,
+                        booking_id=booking.id,
+                        helper_id=booking.helper_id,
+                        payout_type="cancellation_compensation",
+                        recipient_code=recipient_code,
+                        amount_kobo=helper_compensation_kobo,
+                        transfer_reference=transfer_ref,
+                        status="pending",
+                        scheduled_release_at=scheduled_at,
+                        requires_review=requires_review,
+                    )
+                    self._db.add(payout)
+                    await self._db.commit()
+                    await self._db.refresh(payment)
+                    await self._db.refresh(payout)
+                    payout_resp = self._to_payout_response(payout)
+
+                    if requires_review:
+                        logger.warning(
+                            "helper_compensation_cap_exceeded",
+                            booking_id=str(booking.id),
+                            helper_id=str(booking.helper_id),
+                            payout_id=str(payout.id),
+                            recent_comp_count=recent_comp_count,
+                            monthly_cap=self._compensation_monthly_cap,
+                        )
+                else:
+                    await self._db.commit()
+                    await self._db.refresh(payment)
+                    logger.warning(
+                        "en_route_compensation_skipped_no_recipient",
+                        booking_id=str(booking.id),
+                        helper_id=str(booking.helper_id),
+                    )
+        else:
+            await self._db.commit()
+            await self._db.refresh(payment)
+
+        logger.info(
+            "en_route_cancellation_settled",
+            payment_id=str(payment.id),
+            booking_id=str(booking.id),
+            refund_kobo=refund_kobo,
+            helper_compensation_kobo=helper_compensation_kobo,
+            platform_fee_kobo=platform_fee_kobo,
+            payout_queued=payout_resp is not None,
+            requires_review=payout_resp.requires_review if payout_resp is not None else False,
+        )
+        return self._to_payment_detail(payment), payout_resp
+
+    async def release_due_compensation_payouts(
+        self,
+        *,
+        now_utc: datetime | None = None,
+    ) -> int:
+        """Dispatch scheduled en-route compensation payouts whose cooling-off window elapsed."""
+        current = now_utc or datetime.now(UTC)
+        res = await self._db.execute(
+            select(Payout)
+            .where(
+                Payout.payout_type == "cancellation_compensation",
+                Payout.status == "pending",
+                Payout.requires_review.is_(False),
+                Payout.scheduled_release_at.is_not(None),
+                Payout.scheduled_release_at <= current,
+            )
+            .with_for_update(skip_locked=True)
+        )
+        due_payouts = list(res.scalars().all())
+        released = 0
+
+        for payout in due_payouts:
+            profile_res = await self._db.execute(
+                select(HelperProfile).where(HelperProfile.user_id == payout.helper_id)
+            )
+            profile = profile_res.scalar_one_or_none()
+            if profile is not None and profile.paystack_recipient_code:
+                payout.recipient_code = profile.paystack_recipient_code
+
+            dispatched = await self._dispatch_payout_transfer(payout)
+            if (
+                dispatched.status in ("processing", "success")
+                and self._notification_service is not None
+            ):
+                amount_ngn = round(dispatched.amount_kobo / 100.0, 2)
+                try:
+                    await self._notification_service.notify_user(
+                        user_id=dispatched.helper_id,
+                        event_type="payout.released",
+                        title=(
+                            "Compensation Paid!"
+                            if dispatched.status == "success"
+                            else "Compensation Initiated"
+                        ),
+                        body=(
+                            f"Your travel compensation of NGN {amount_ngn:,.2f} has been "
+                            + (
+                                "settled to your bank account."
+                                if dispatched.status == "success"
+                                else "initiated to your bank account."
+                            )
+                        ),
+                        data={
+                            "event": "payout.released",
+                            "booking_id": str(dispatched.booking_id),
+                            "payout_id": str(dispatched.id),
+                            "payout_type": "cancellation_compensation",
+                        },
+                        commit=True,
+                    )
+                except Exception as exc:
+                    logger.warning(
+                        "compensation_release_notification_failed",
+                        payout_id=str(dispatched.id),
+                        error=str(exc),
+                    )
+            released += 1
+
+        return released
 
     # ─── Read / History ───────────────────────────────────────────────────────
 

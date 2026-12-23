@@ -244,12 +244,15 @@ class HelperService:
     def _build_earnings_bucket(payouts: list[Payout]) -> EarningsPeriodBreakdown:
         settled_kobo = sum(p.amount_kobo for p in payouts if p.status == "success")
         pending_kobo = sum(p.amount_kobo for p in payouts if p.status in ("pending", "processing"))
+        completed_jobs_count = sum(
+            1 for p in payouts if (p.payout_type or "job_settlement") == "job_settlement"
+        )
         return EarningsPeriodBreakdown(
             settled_kobo=settled_kobo,
             settled_ngn=round(settled_kobo / 100.0, 2),
             pending_kobo=pending_kobo,
             pending_ngn=round(pending_kobo / 100.0, 2),
-            jobs_count=len(payouts),
+            jobs_count=completed_jobs_count,
         )
 
     async def get_my_earnings(

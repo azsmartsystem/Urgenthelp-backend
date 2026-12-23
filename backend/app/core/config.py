@@ -137,6 +137,15 @@ class Settings(BaseSettings):
     BOOKING_ON_TIME_GRACE_MINUTES: int = Field(default=15, ge=0, le=120)
     REVIEW_WINDOW_DAYS: int = Field(default=14, ge=1, le=365)
 
+    # ── En-Route Cancellation & Anti-Gaming Policy ────────────────────────────
+    EN_ROUTE_CANCEL_HELPER_RATE: float = Field(default=0.20, ge=0.0, le=1.0)
+    EN_ROUTE_CANCEL_PLATFORM_RATE: float = Field(default=0.10, ge=0.0, le=1.0)
+    EN_ROUTE_CANCEL_GRACE_MINUTES: int = Field(default=3, ge=0, le=60)
+    EN_ROUTE_CANCEL_ETA_BUFFER_MINUTES: int = Field(default=15, ge=0, le=180)
+    EN_ROUTE_CANCEL_FALLBACK_ETA_MINUTES: int = Field(default=40, ge=5, le=240)
+    EN_ROUTE_COMPENSATION_DELAY_HOURS: int = Field(default=2, ge=0, le=168)
+    EN_ROUTE_COMPENSATION_MONTHLY_CAP: int = Field(default=2, ge=1, le=50)
+
     @field_validator("DEV_STATIC_OTP", mode="before")
     @classmethod
     def normalize_dev_static_otp(cls, v: object) -> object:

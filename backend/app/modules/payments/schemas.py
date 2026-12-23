@@ -8,8 +8,9 @@ from app.schemas.base import AppBaseModel
 from pydantic import ConfigDict, Field, Strict, field_validator
 
 PaymentProvider = Literal["paystack", "flutterwave"]
-PaymentStatus = Literal["pending", "paid", "failed", "refunded"]
+PaymentStatus = Literal["pending", "paid", "failed", "refunded", "partially_refunded"]
 PayoutStatus = Literal["pending", "processing", "success", "failed"]
+PayoutType = Literal["job_settlement", "cancellation_compensation"]
 
 
 class BankResponse(AppBaseModel):
@@ -102,6 +103,8 @@ class PaymentDetailResponse(AppBaseModel):
     total_charged_kobo: int
     platform_commission_kobo: int
     helper_payout_kobo: int
+    refunded_amount_kobo: int = 0
+    cancellation_fee_kobo: int = 0
     authorization_url: str | None = None
     gateway_reference: str | None = None
     paid_at: datetime | None = None
@@ -111,17 +114,20 @@ class PaymentDetailResponse(AppBaseModel):
 
 
 class PayoutResponse(AppBaseModel):
-    """Helper payout record for a completed booking."""
+    """Helper payout record for a completed booking or en-route cancellation compensation."""
 
     id: uuid.UUID
     payment_id: uuid.UUID
     booking_id: uuid.UUID
     helper_id: uuid.UUID
+    payout_type: PayoutType = "job_settlement"
     amount_kobo: int
     amount_ngn: float
     transfer_reference: str
     transfer_code: str | None = None
     status: PayoutStatus
+    scheduled_release_at: datetime | None = None
+    requires_review: bool = False
     failure_reason: str | None = None
     settled_at: datetime | None = None
     created_at: datetime

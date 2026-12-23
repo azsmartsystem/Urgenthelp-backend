@@ -48,6 +48,8 @@ def _get_service(
         banks_cache_ttl_seconds=settings.PAYSTACK_BANKS_CACHE_TTL_SECONDS,
         notification_service=notification_service,
         mock_transfers=settings.PAYSTACK_MOCK_TRANSFERS,
+        compensation_delay_hours=settings.EN_ROUTE_COMPENSATION_DELAY_HOURS,
+        compensation_monthly_cap=settings.EN_ROUTE_COMPENSATION_MONTHLY_CAP,
     )
 
 

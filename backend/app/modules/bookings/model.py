@@ -129,6 +129,10 @@ class Booking(UUIDPrimaryKeyMixin, TimestampMixin, Base):
         DateTime(timezone=True),
         nullable=True,
     )
+    en_route_eta_seconds: Mapped[float | None] = mapped_column(
+        Float,
+        nullable=True,
+    )
     started_at: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True),
         nullable=True,
@@ -179,7 +183,7 @@ class Booking(UUIDPrimaryKeyMixin, TimestampMixin, Base):
         "requested": ["matched", "cancelled"],
         "matched": ["accepted", "requested", "cancelled"],
         "accepted": ["en_route", "requested", "cancelled"],
-        "en_route": ["in_progress"],
+        "en_route": ["in_progress", "cancelled"],
         "in_progress": ["awaiting_confirmation", "disputed"],
         "awaiting_confirmation": ["completed", "disputed"],
         "completed": [],

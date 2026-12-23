@@ -20,6 +20,7 @@ from app.modules.bookings.schemas import (
     BookingSortBy,
     BookingStatus,
     CancelBookingRequest,
+    CancellationPreviewResponse,
     CounterOfferRequest,
     CreateBookingRequest,
     CreateBookingResponse,
@@ -110,6 +111,11 @@ def _get_service(
         storage_backend=storage_backend,
         no_show_grace_minutes=settings.BOOKING_NO_SHOW_GRACE_MINUTES,
         presigned_url_expire_seconds=settings.S3_PRESIGNED_URL_EXPIRE_SECONDS,
+        en_route_cancel_helper_rate=settings.EN_ROUTE_CANCEL_HELPER_RATE,
+        en_route_cancel_platform_rate=settings.EN_ROUTE_CANCEL_PLATFORM_RATE,
+        en_route_cancel_grace_minutes=settings.EN_ROUTE_CANCEL_GRACE_MINUTES,
+        en_route_cancel_eta_buffer_minutes=settings.EN_ROUTE_CANCEL_ETA_BUFFER_MINUTES,
+        en_route_cancel_fallback_eta_minutes=settings.EN_ROUTE_CANCEL_FALLBACK_ETA_MINUTES,
     )
 
 
@@ -563,6 +569,25 @@ async def reschedule_booking(
         booking_id=booking_id,
         customer_id=_parse_user_id(current_user),
         scheduled_at=payload.scheduled_at,
+    )
+
+
+@router.get(
+    "/{booking_id}/cancel-preview",
+    response_model=CancellationPreviewResponse,
+    status_code=200,
+    summary="Preview cancellation fee and refund split before confirming",
+    responses=error_responses(401, 403, 404),
+)
+async def preview_booking_cancellation(
+    booking_id: uuid.UUID,
+    current_user: Annotated[TokenPayload, Depends(get_current_user)],
+    service: Annotated[BookingService, Depends(_get_service)],
+) -> CancellationPreviewResponse:
+    """Return server-authoritative cancellation fee and refund breakdown."""
+    return await service.preview_cancellation(
+        booking_id=booking_id,
+        actor_id=_parse_user_id(current_user),
     )
 
 

@@ -208,3 +208,25 @@ async def test_sweep_nudges_stale_accepted_and_in_progress_bookings_once() -> No
     assert stale_in_progress.stale_in_progress_nudge_sent_at == now
     assert fresh_in_progress.stale_in_progress_nudge_sent_at is None
     assert notification_service.notify_user.await_count == 2
+
+
+@pytest.mark.asyncio
+async def test_sweep_releases_due_en_route_compensations() -> None:
+    now = datetime(2026, 12, 23, 15, 0, tzinfo=UTC)
+    db = AsyncMock()
+    db.execute = AsyncMock(
+        side_effect=[
+            _scalars_all([]),  # auto_settle
+            _scalars_all([]),  # unpaid_expiry
+            _rows_all([]),  # stale_accepted
+            _scalars_all([]),  # stale_in_progress
+        ]
+    )
+    payment_service = AsyncMock()
+    payment_service.release_due_compensation_payouts = AsyncMock(return_value=2)
+
+    sweep = BookingSweepService(db=db, payment_service=payment_service)
+    summary = await sweep.run_all(now_utc=now)
+
+    assert summary.compensations_released == 2
+    payment_service.release_due_compensation_payouts.assert_awaited_once_with(now_utc=now)

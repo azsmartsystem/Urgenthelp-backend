@@ -1175,3 +1175,197 @@ async def test_sync_payout_status_reconciles_success_failed_and_pending() -> Non
     )
     with pytest.raises(PaymentNotFoundError):
         await svc_missing.sync_payout_status(uuid.uuid4())
+
+
+@pytest.mark.asyncio
+async def test_settle_en_route_cancellation_queues_compensation_and_enforces_cap() -> None:
+    from datetime import timedelta
+
+    customer = _make_user(role="customer")
+    helper = _make_user(role="helper")
+    profile = HelperProfile(
+        id=uuid.uuid4(),
+        user_id=helper.id,
+        paystack_recipient_code="RCP_comp_1",
+    )
+    booking = _make_booking(
+        customer_id=customer.id,
+        helper_id=helper.id,
+        status="cancelled",
+        agreed_price=15_000.0,
+    )
+    now = datetime(2026, 12, 23, 12, 0, tzinfo=UTC)
+
+    def _assign_pk(obj: object) -> None:
+        if isinstance(obj, Payout):
+            obj.id = obj.id or uuid.uuid4()
+            obj.created_at = obj.created_at or now
+            obj.updated_at = obj.updated_at or now
+
+    # 1. Under monthly cap (0 recent compensations) -> auto-release scheduled in 2h
+    payment1 = Payment(
+        id=uuid.uuid4(),
+        booking_id=booking.id,
+        customer_id=customer.id,
+        reference="UH-comp-1",
+        provider="paystack",
+        currency="NGN",
+        amount_kobo=1_500_000,
+        customer_fee_kobo=32_995,
+        total_charged_kobo=1_532_995,
+        platform_commission_kobo=150_000,
+        helper_payout_kobo=1_350_000,
+        status="paid",
+        paid_at=now - timedelta(minutes=15),
+        created_at=now - timedelta(minutes=15),
+        updated_at=now - timedelta(minutes=15),
+    )
+    gw1 = MockPaymentGateway()
+    db1 = AsyncMock()
+    db1.add = MagicMock(side_effect=_assign_pk)
+    db1.execute = AsyncMock(
+        side_effect=[
+            _scalar_result(payment1),  # paid payment
+            _scalar_result(None),  # no existing payout
+            _scalar_result(profile),  # helper profile
+            _scalar_result(0),  # recent compensation count
+        ]
+    )
+    svc1 = PaymentService(
+        db=db1,
+        gateway=gw1,
+        paystack_secret_key="sk_test_123",
+        compensation_delay_hours=2,
+        compensation_monthly_cap=2,
+    )
+    settled1 = await svc1.settle_en_route_cancellation(
+        booking,
+        refund_kobo=1_050_000,
+        helper_compensation_kobo=300_000,
+        platform_fee_kobo=150_000,
+        now_utc=now,
+    )
+    assert settled1 is not None
+    pay_detail1, payout1 = settled1
+    assert pay_detail1.status == "partially_refunded"
+    assert pay_detail1.refunded_amount_kobo == 1_050_000
+    assert pay_detail1.cancellation_fee_kobo == 450_000
+    assert pay_detail1.platform_commission_kobo == 150_000
+    assert pay_detail1.helper_payout_kobo == 300_000
+    assert gw1.refunds == [{"transaction_reference": "UH-comp-1", "amount_kobo": 1_050_000}]
+    assert payout1 is not None
+    assert payout1.payout_type == "cancellation_compensation"
+    assert payout1.status == "pending"
+    assert payout1.amount_kobo == 300_000
+    assert payout1.requires_review is False
+    assert payout1.scheduled_release_at == now + timedelta(hours=2)
+
+    # 2. At monthly cap (2 recent compensations) -> customer refunded, helper held for review
+    payment2 = Payment(
+        id=uuid.uuid4(),
+        booking_id=booking.id,
+        customer_id=customer.id,
+        reference="UH-comp-2",
+        provider="paystack",
+        currency="NGN",
+        amount_kobo=1_500_000,
+        customer_fee_kobo=32_995,
+        total_charged_kobo=1_532_995,
+        platform_commission_kobo=150_000,
+        helper_payout_kobo=1_350_000,
+        status="paid",
+        paid_at=now - timedelta(minutes=15),
+        created_at=now - timedelta(minutes=15),
+        updated_at=now - timedelta(minutes=15),
+    )
+    gw2 = MockPaymentGateway()
+    db2 = AsyncMock()
+    db2.add = MagicMock(side_effect=_assign_pk)
+    db2.execute = AsyncMock(
+        side_effect=[
+            _scalar_result(payment2),
+            _scalar_result(None),
+            _scalar_result(profile),
+            _scalar_result(2),  # cap hit!
+        ]
+    )
+    svc2 = PaymentService(
+        db=db2,
+        gateway=gw2,
+        paystack_secret_key="sk_test_123",
+        compensation_delay_hours=2,
+        compensation_monthly_cap=2,
+    )
+    settled2 = await svc2.settle_en_route_cancellation(
+        booking,
+        refund_kobo=1_050_000,
+        helper_compensation_kobo=300_000,
+        platform_fee_kobo=150_000,
+        now_utc=now,
+    )
+    assert settled2 is not None
+    _, payout2 = settled2
+    assert payout2 is not None
+    assert payout2.requires_review is True
+    assert gw2.refunds == [{"transaction_reference": "UH-comp-2", "amount_kobo": 1_050_000}]
+
+    # 3. Webhook refund.processed preserves partially_refunded status
+    db_wh = AsyncMock()
+    db_wh.execute = AsyncMock(return_value=_scalar_result(payment1))
+    svc_wh = PaymentService(db=db_wh, gateway=MockPaymentGateway(), paystack_secret_key="sk_test")
+    handled = await svc_wh._handle_refund_processed({"transaction_reference": "UH-comp-1"})
+    assert handled is True
+    assert payment1.status == "partially_refunded"
+
+
+@pytest.mark.asyncio
+async def test_release_due_compensation_payouts_dispatches_and_notifies() -> None:
+    from datetime import timedelta
+
+    helper = _make_user(role="helper")
+    profile = HelperProfile(
+        id=uuid.uuid4(),
+        user_id=helper.id,
+        paystack_recipient_code="RCP_updated",
+    )
+    now = datetime(2026, 12, 23, 15, 0, tzinfo=UTC)
+    due_payout = Payout(
+        id=uuid.uuid4(),
+        payment_id=uuid.uuid4(),
+        booking_id=uuid.uuid4(),
+        helper_id=helper.id,
+        payout_type="cancellation_compensation",
+        recipient_code="RCP_old",
+        amount_kobo=300_000,
+        transfer_reference="UHC-due-1",
+        status="pending",
+        scheduled_release_at=now - timedelta(minutes=5),
+        requires_review=False,
+        created_at=now - timedelta(hours=2),
+        updated_at=now - timedelta(hours=2),
+    )
+
+    db = AsyncMock()
+    db.execute = AsyncMock(
+        side_effect=[
+            _scalars_result([due_payout]),
+            _scalar_result(profile),
+        ]
+    )
+    notif = AsyncMock()
+    svc = PaymentService(
+        db=db,
+        gateway=MockPaymentGateway(),
+        paystack_secret_key="sk_test_123",
+        notification_service=notif,
+        mock_transfers=True,
+    )
+    released = await svc.release_due_compensation_payouts(now_utc=now)
+    assert released == 1
+    assert due_payout.recipient_code == "RCP_updated"
+    assert due_payout.status == "success"
+    assert due_payout.settled_at is not None
+    notif.notify_user.assert_awaited_once()
+    assert notif.notify_user.await_args is not None
+    assert notif.notify_user.await_args.kwargs["title"] == "Compensation Paid!"
+    assert "3,000.00" in notif.notify_user.await_args.kwargs["body"]
