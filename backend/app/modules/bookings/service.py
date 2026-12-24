@@ -1865,21 +1865,32 @@ class BookingService:
                 profile.completed_jobs_count += 1
 
         await self._db.commit()
+        payout_amount_ngn: float | None = None
         if self._payment_service is not None:
-            await self._payment_service.trigger_booking_payout(booking)
+            payout_res = await self._payment_service.trigger_booking_payout(booking)
+            raw_amt: object = getattr(payout_res, "amount_ngn", None)
+            if isinstance(raw_amt, (int, float)) and not isinstance(raw_amt, bool) and raw_amt > 0:
+                payout_amount_ngn = float(raw_amt)
         await self._db.refresh(booking)
 
         await self._notify_customer_booking_completed(booking)
         if booking.helper_id is not None:
+            payout_body = (
+                f"Customer confirmed your {booking.category.name} job. "
+                f"Your NGN {payout_amount_ngn:,.2f} payout (after 10% platform fee) "
+                "has been initiated to your bank account."
+                if payout_amount_ngn is not None
+                else (
+                    f"Customer confirmed your {booking.category.name} job. "
+                    "Your 90% payout has been initiated to your bank account."
+                )
+            )
             await self._notify_user_event(
                 user_id=booking.helper_id,
                 booking_id=booking.id,
                 event_type="payout.released",
                 title="Payment Released!",
-                body=(
-                    f"Customer confirmed your {booking.category.name} job. "
-                    "Your 90% payout has been initiated to your bank account."
-                ),
+                body=payout_body,
             )
 
         logger.info(

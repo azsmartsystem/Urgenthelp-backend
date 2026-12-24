@@ -112,22 +112,36 @@ class BookingSweepService:
 
             await self._db.commit()
 
+            payout_amount_ngn: float | None = None
             if self._payment_service is not None:
-                await self._payment_service.trigger_booking_payout(booking)
+                payout_res = await self._payment_service.trigger_booking_payout(booking)
+                raw_amt: object = getattr(payout_res, "amount_ngn", None)
+                if (
+                    isinstance(raw_amt, (int, float))
+                    and not isinstance(raw_amt, bool)
+                    and raw_amt > 0
+                ):
+                    payout_amount_ngn = float(raw_amt)
 
             if self._notification_service is not None:
                 category_name = booking.category.name if booking.category is not None else "service"
                 if booking.helper_id is not None:
+                    helper_body = (
+                        f"Your {category_name} job was automatically confirmed after "
+                        f"{self._auto_settle_hours} hours. Your NGN {payout_amount_ngn:,.2f} "
+                        "payout (after 10% platform fee) has been initiated."
+                        if payout_amount_ngn is not None
+                        else (
+                            f"Your {category_name} job was automatically confirmed after "
+                            f"{self._auto_settle_hours} hours. Your 90% payout has been initiated."
+                        )
+                    )
                     try:
                         await self._notification_service.notify_user(
                             user_id=booking.helper_id,
                             event_type="payout.released",
                             title="Job Auto-Confirmed & Payout Released",
-                            body=(
-                                f"Your {category_name} job was automatically confirmed after "
-                                f"{self._auto_settle_hours} hours. Your 90% payout has been "
-                                "initiated."
-                            ),
+                            body=helper_body,
                             data={
                                 "event": "payout.released",
                                 "booking_id": str(booking.id),

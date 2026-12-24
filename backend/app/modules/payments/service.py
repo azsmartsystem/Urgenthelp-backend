@@ -95,18 +95,28 @@ class PaymentService:
     async def _notify_payment_received(self, payment: Payment) -> None:
         if self._notification_service is None:
             return
-        amount_ngn = round(payment.amount_kobo / 100.0, 2)
+        service_ngn = round(payment.amount_kobo / 100.0, 2)
+        fee_ngn = round(payment.customer_fee_kobo / 100.0, 2)
+        total_ngn = round(payment.total_charged_kobo / 100.0, 2)
+        helper_payout_ngn = round(payment.helper_payout_kobo / 100.0, 2)
         payload_data = {
             "event": "payment.received",
             "booking_id": str(payment.booking_id),
             "payment_id": str(payment.id),
         }
         try:
+            customer_body = (
+                f"Your payment of NGN {total_ngn:,.2f} "
+                f"(NGN {service_ngn:,.2f} service + NGN {fee_ngn:,.2f} checkout fee) "
+                "is confirmed in escrow."
+                if fee_ngn > 0
+                else f"Your payment of NGN {total_ngn:,.2f} has been confirmed in escrow."
+            )
             await self._notification_service.notify_user(
                 user_id=payment.customer_id,
                 event_type="payment.received",
                 title="Payment Received",
-                body=f"Your payment of NGN {amount_ngn:,.2f} has been confirmed.",
+                body=customer_body,
                 data=payload_data,
                 commit=True,
             )
@@ -125,8 +135,9 @@ class PaymentService:
                     event_type="payment.received",
                     title="Escrow Funded — Ready to Go!",
                     body=(
-                        f"Customer payment of NGN {amount_ngn:,.2f} is secured in escrow. "
-                        "You can head over to the job now."
+                        f"Customer funded NGN {service_ngn:,.2f} in escrow. "
+                        f"Your payout on completion will be NGN {helper_payout_ngn:,.2f} "
+                        "(after 10% platform fee). You can head over to the job now."
                     ),
                     data=payload_data,
                     commit=True,
