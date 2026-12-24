@@ -7,6 +7,7 @@ import json
 import uuid
 from datetime import UTC, datetime, timedelta
 from typing import cast
+from urllib.parse import urlparse
 
 import redis.asyncio as aioredis
 import structlog
@@ -27,6 +28,7 @@ from app.modules.bookings.model import Booking
 from app.modules.helpers.model import HelperProfile
 from app.modules.notifications.service import NotificationService
 from app.modules.payments.gateway import (
+    MockPaymentGateway,
     PaymentGateway,
     calculate_customer_checkout_amounts,
     is_paystack_webhook_event,
@@ -50,7 +52,8 @@ from app.modules.payments.schemas import (
     WebhookAckResponse,
 )
 from app.modules.users.model import User
-from sqlalchemy import func, select
+from sqlalchemy import case, func, select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 logger = structlog.get_logger(__name__)
@@ -59,7 +62,26 @@ _PAYABLE_BOOKING_STATUSES: frozenset[str] = frozenset({"accepted", "en_route", "
 _BANKS_CACHE_KEY = "paystack:banks:ngn"
 _VERIFY_THROTTLE_PREFIX = "paystack:verify:throttle:"
 _VERIFY_THROTTLE_SECONDS = 10
+_PENDING_PAYMENT_REUSE_TTL = timedelta(minutes=15)
 _WEBHOOK_PING_EVENTS: frozenset[str] = frozenset({"ping", "webhook.ping", "webhook.test"})
+
+
+def _extract_paystack_access_code(authorization_url: str) -> str:
+    """Extract Paystack checkout access_code from https://checkout.paystack.com/<code>."""
+    parsed = urlparse(authorization_url)
+    host = (parsed.hostname or "").lower()
+    segments = [seg for seg in parsed.path.split("/") if seg]
+    if host.endswith("paystack.com") and len(segments) == 1 and segments[0] != "mock":
+        return segments[0]
+    return ""
+
+
+def _is_unique_paid_booking_violation(exc: IntegrityError) -> bool:
+    """Return True if an IntegrityError originated from uq_payments_paid_booking."""
+    msg = str(exc.orig or exc).lower()
+    return "uq_payments_paid_booking" in msg or (
+        "unique" in msg and "payments" in msg and "booking_id" in msg
+    )
 
 
 class PaymentService:
@@ -370,10 +392,21 @@ class PaymentService:
                 context={"booking_id": str(booking_id), "current": booking.status},
             )
 
-        existing_paid_res = await self._db.execute(
-            select(Payment).where(Payment.booking_id == booking_id, Payment.status == "paid")
+        existing_res = await self._db.execute(
+            select(Payment)
+            .where(
+                Payment.booking_id == booking_id,
+                Payment.status.in_(("paid", "pending")),
+            )
+            .order_by(
+                case((Payment.status == "paid", 0), else_=1),
+                Payment.created_at.desc(),
+                Payment.id.desc(),
+            )
+            .limit(1)
         )
-        if existing_paid_res.scalar_one_or_none() is not None:
+        existing_payment = existing_res.scalar_one_or_none()
+        if existing_payment is not None and existing_payment.status == "paid":
             raise PaymentAlreadyCompletedError(context={"booking_id": str(booking_id)})
 
         agreed_ngn = (
@@ -390,6 +423,50 @@ class PaymentService:
             agreed_kobo,
             commission_rate=self._commission_rate,
         )
+
+        # Reuse a fresh, matching pending checkout session to prevent multi-tab duplicate charges.
+        if (
+            existing_payment is not None
+            and existing_payment.status == "pending"
+            and existing_payment.amount_kobo == amounts.agreed_amount_kobo
+            and existing_payment.authorization_url
+            and (
+                "/mock/" not in existing_payment.authorization_url
+                or isinstance(self._gateway, MockPaymentGateway)
+            )
+        ):
+            raw_created: object = existing_payment.created_at
+            if isinstance(raw_created, datetime):
+                created_utc = (
+                    raw_created
+                    if raw_created.tzinfo is not None
+                    else raw_created.replace(tzinfo=UTC)
+                )
+                if datetime.now(UTC) - created_utc <= _PENDING_PAYMENT_REUSE_TTL:
+                    logger.info(
+                        "booking_payment_reused_pending",
+                        payment_id=str(existing_payment.id),
+                        booking_id=str(booking.id),
+                        reference=existing_payment.reference,
+                    )
+                    return InitiatePaymentResponse(
+                        payment_id=existing_payment.id,
+                        booking_id=existing_payment.booking_id,
+                        reference=existing_payment.reference,
+                        provider=cast(PaymentProvider, existing_payment.provider),
+                        currency=existing_payment.currency,
+                        status=cast(PaymentStatus, existing_payment.status),
+                        authorization_url=existing_payment.authorization_url,
+                        access_code=_extract_paystack_access_code(
+                            existing_payment.authorization_url
+                        ),
+                        amount_kobo=existing_payment.amount_kobo,
+                        customer_fee_kobo=existing_payment.customer_fee_kobo,
+                        total_charged_kobo=existing_payment.total_charged_kobo,
+                        amount_ngn=round(existing_payment.amount_kobo / 100.0, 2),
+                        customer_fee_ngn=round(existing_payment.customer_fee_kobo / 100.0, 2),
+                        total_charged_ngn=round(existing_payment.total_charged_kobo / 100.0, 2),
+                    )
         reference = f"UH-{booking.id.hex[:8]}-{uuid.uuid4().hex[:10]}"
         payer_email = customer.email or f"{customer.phone}@urgenthelp.local"
 
@@ -531,10 +608,26 @@ class PaymentService:
             raise PaymentFailedError(detail="Paid amount is less than expected total.")
 
         gateway_id = data.get("id")
+        resolved_gateway_ref = str(gateway_id) if gateway_id is not None else ref
         payment.status = "paid"
         payment.paid_at = datetime.now(UTC)
-        payment.gateway_reference = str(gateway_id) if gateway_id is not None else ref
-        await self._db.commit()
+        payment.gateway_reference = resolved_gateway_ref
+        try:
+            await self._db.commit()
+        except IntegrityError as exc:
+            if not _is_unique_paid_booking_violation(exc):
+                await self._db.rollback()
+                raise
+            await self._handle_duplicate_paid_charge(
+                payment_id=payment.id,
+                booking_id=payment.booking_id,
+                reference=payment.reference,
+                total_charged_kobo=payment.total_charged_kobo,
+                gateway_reference=resolved_gateway_ref,
+                source="webhook",
+            )
+            return True
+
         await self._notify_payment_received(payment)
 
         logger.info(
@@ -544,6 +637,71 @@ class PaymentService:
             reference=ref,
         )
         return True
+
+    async def _handle_duplicate_paid_charge(
+        self,
+        *,
+        payment_id: uuid.UUID,
+        booking_id: uuid.UUID,
+        reference: str,
+        total_charged_kobo: int,
+        gateway_reference: str,
+        source: str,
+    ) -> None:
+        """Auto-refund a duplicate gateway charge blocked by uq_payments_paid_booking."""
+        await self._db.rollback()
+        logger.warning(
+            "paystack_duplicate_charge_detected",
+            payment_id=str(payment_id),
+            booking_id=str(booking_id),
+            reference=reference,
+            total_charged_kobo=total_charged_kobo,
+            source=source,
+        )
+
+        refund_succeeded = False
+        try:
+            await self._gateway.refund_transaction(
+                transaction_reference=reference,
+                amount_kobo=total_charged_kobo,
+            )
+            refund_succeeded = True
+        except Exception as exc:
+            logger.error(
+                "paystack_duplicate_charge_auto_refund_failed",
+                payment_id=str(payment_id),
+                booking_id=str(booking_id),
+                reference=reference,
+                total_charged_kobo=total_charged_kobo,
+                manual_refund_required=True,
+                error=str(exc),
+            )
+
+        res = await self._db.execute(
+            select(Payment).where(Payment.id == payment_id).with_for_update()
+        )
+        dup_payment = res.scalar_one_or_none()
+        if dup_payment is None:
+            return
+
+        now = datetime.now(UTC)
+        dup_payment.gateway_reference = gateway_reference
+        if refund_succeeded:
+            dup_payment.status = "refunded"
+            dup_payment.refunded_amount_kobo = total_charged_kobo
+            dup_payment.refunded_at = now
+        else:
+            dup_payment.status = "failed"
+        await self._db.commit()
+        if refund_succeeded:
+            logger.info(
+                "paystack_duplicate_charge_auto_refunded",
+                payment_id=str(payment_id),
+                booking_id=str(booking_id),
+                reference=reference,
+                refunded_amount_kobo=total_charged_kobo,
+                source=source,
+            )
 
     async def _handle_transfer_outcome(
         self,
@@ -1130,10 +1288,25 @@ class PaymentService:
                     received_kobo=verified.amount_kobo,
                 )
                 return
+            resolved_gateway_ref = verified.gateway_reference or payment.reference
             payment.status = "paid"
             payment.paid_at = datetime.now(UTC)
-            payment.gateway_reference = verified.gateway_reference or payment.reference
-            await self._db.commit()
+            payment.gateway_reference = resolved_gateway_ref
+            try:
+                await self._db.commit()
+            except IntegrityError as exc:
+                if not _is_unique_paid_booking_violation(exc):
+                    await self._db.rollback()
+                    raise
+                await self._handle_duplicate_paid_charge(
+                    payment_id=payment.id,
+                    booking_id=payment.booking_id,
+                    reference=payment.reference,
+                    total_charged_kobo=payment.total_charged_kobo,
+                    gateway_reference=resolved_gateway_ref,
+                    source="verify",
+                )
+                return
             await self._db.refresh(payment)
             await self._notify_payment_received(payment)
             logger.info(

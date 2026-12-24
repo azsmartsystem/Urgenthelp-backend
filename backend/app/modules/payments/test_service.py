@@ -1369,3 +1369,185 @@ async def test_release_due_compensation_payouts_dispatches_and_notifies() -> Non
     assert notif.notify_user.await_args is not None
     assert notif.notify_user.await_args.kwargs["title"] == "Compensation Paid!"
     assert "3,000.00" in notif.notify_user.await_args.kwargs["body"]
+
+
+@pytest.mark.asyncio
+async def test_initiate_booking_payment_reuses_fresh_pending_checkout_and_skips_stale() -> None:
+    from datetime import timedelta
+
+    customer = _make_user(role="customer")
+    helper = _make_user(role="helper")
+    booking = _make_booking(customer_id=customer.id, helper_id=helper.id, status="accepted")
+    now = datetime.now(UTC)
+
+    fresh_pending = Payment(
+        id=uuid.uuid4(),
+        booking_id=booking.id,
+        customer_id=customer.id,
+        reference="UH-fresh-pending",
+        provider="paystack",
+        currency="NGN",
+        amount_kobo=800_000,
+        customer_fee_kobo=22_335,
+        total_charged_kobo=822_335,
+        platform_commission_kobo=80_000,
+        helper_payout_kobo=720_000,
+        status="pending",
+        authorization_url="https://checkout.paystack.com/acc_fresh_123",
+        created_at=now - timedelta(minutes=3),
+    )
+    stale_pending = Payment(
+        id=uuid.uuid4(),
+        booking_id=booking.id,
+        customer_id=customer.id,
+        reference="UH-stale-pending",
+        provider="paystack",
+        currency="NGN",
+        amount_kobo=800_000,
+        customer_fee_kobo=22_335,
+        total_charged_kobo=822_335,
+        platform_commission_kobo=80_000,
+        helper_payout_kobo=720_000,
+        status="pending",
+        authorization_url="https://checkout.paystack.com/acc_stale_456",
+        created_at=now - timedelta(minutes=30),
+    )
+
+    def _assign_pk(obj: object) -> None:
+        if isinstance(obj, Payment):
+            obj.id = uuid.uuid4()
+
+    db = AsyncMock()
+    db.add = MagicMock(side_effect=_assign_pk)
+    db.execute = AsyncMock(
+        side_effect=[
+            # 1. Fresh pending -> reused without calling gateway
+            _scalar_result(customer),
+            _scalar_result(booking),
+            _scalar_result(fresh_pending),
+            # 2. Stale pending -> mints a new checkout reference
+            _scalar_result(customer),
+            _scalar_result(booking),
+            _scalar_result(stale_pending),
+        ]
+    )
+    gw = MockPaymentGateway()
+    svc = PaymentService(db=db, gateway=gw, paystack_secret_key="sk_test_123")
+
+    reused = await svc.initiate_booking_payment(customer.id, booking.id)
+    assert reused.payment_id == fresh_pending.id
+    assert reused.reference == "UH-fresh-pending"
+    assert reused.access_code == "acc_fresh_123"
+    assert len(gw.initialized) == 0
+
+    minted = await svc.initiate_booking_payment(customer.id, booking.id)
+    assert minted.reference != stale_pending.reference
+    assert len(gw.initialized) == 1
+
+
+@pytest.mark.asyncio
+async def test_webhook_and_verify_auto_refund_duplicate_paid_charge_on_unique_violation() -> None:
+    from app.modules.payments.gateway import GatewayVerifyResult
+    from sqlalchemy.exc import IntegrityError
+
+    booking_id = uuid.uuid4()
+    customer_id = uuid.uuid4()
+    dup_payment_webhook = Payment(
+        id=uuid.uuid4(),
+        booking_id=booking_id,
+        customer_id=customer_id,
+        reference="UH-dup-webhook-ref",
+        provider="paystack",
+        currency="NGN",
+        amount_kobo=800_000,
+        customer_fee_kobo=22_335,
+        total_charged_kobo=822_335,
+        platform_commission_kobo=80_000,
+        helper_payout_kobo=720_000,
+        status="pending",
+        authorization_url="https://checkout.paystack.com/acc_dup_1",
+    )
+
+    unique_err = IntegrityError(
+        "UPDATE payments SET status='paid'",
+        {},
+        Exception('duplicate key value violates unique constraint "uq_payments_paid_booking"'),
+    )
+
+    db = AsyncMock()
+    db.execute = AsyncMock(
+        side_effect=[
+            _scalar_result(dup_payment_webhook),  # _handle_charge_success lock
+            _scalar_result(dup_payment_webhook),  # _handle_duplicate_paid_charge re-fetch
+        ]
+    )
+    db.commit = AsyncMock(side_effect=[unique_err, None])
+
+    gw = MockPaymentGateway()
+    notif = AsyncMock()
+    svc = PaymentService(
+        db=db,
+        gateway=gw,
+        paystack_secret_key="sk_test_123",
+        notification_service=notif,
+    )
+
+    handled = await svc._handle_charge_success(
+        {"reference": dup_payment_webhook.reference, "amount": 822_335, "id": 999001}
+    )
+    assert handled is True
+    assert dup_payment_webhook.status == "refunded"
+    assert dup_payment_webhook.refunded_amount_kobo == 822_335
+    assert dup_payment_webhook.refunded_at is not None
+    assert gw.refunds == [{"transaction_reference": "UH-dup-webhook-ref", "amount_kobo": 822_335}]
+    notif.notify_user.assert_not_awaited()
+
+    # Now verify _reconcile_pending_payment handles IntegrityError + failed auto-refund safely
+    dup_payment_verify = Payment(
+        id=uuid.uuid4(),
+        booking_id=booking_id,
+        customer_id=customer_id,
+        reference="UH-dup-verify-ref",
+        provider="paystack",
+        currency="NGN",
+        amount_kobo=800_000,
+        customer_fee_kobo=22_335,
+        total_charged_kobo=822_335,
+        platform_commission_kobo=80_000,
+        helper_payout_kobo=720_000,
+        status="pending",
+        authorization_url="https://checkout.paystack.com/acc_dup_2",
+    )
+    from app.modules.payments.gateway import GatewayRefundResult
+
+    class _FailingRefundGateway(MockPaymentGateway):
+        async def refund_transaction(
+            self,
+            *,
+            transaction_reference: str,
+            amount_kobo: int | None = None,
+        ) -> GatewayRefundResult:
+            raise RuntimeError("Paystack refund 503")
+
+    failing_gw = _FailingRefundGateway()
+    failing_gw.verified_results["UH-dup-verify-ref"] = GatewayVerifyResult(
+        reference="UH-dup-verify-ref",
+        status="success",
+        amount_kobo=822_335,
+        gateway_reference="999002",
+    )
+
+    db2 = AsyncMock()
+    db2.execute = AsyncMock(side_effect=[_scalar_result(dup_payment_verify)])
+    db2.commit = AsyncMock(side_effect=[unique_err, None])
+
+    svc2 = PaymentService(
+        db=db2,
+        gateway=failing_gw,
+        paystack_secret_key="sk_test_123",
+        notification_service=notif,
+    )
+    await svc2._reconcile_pending_payment(dup_payment_verify)
+    assert dup_payment_verify.status == "failed"
+    assert dup_payment_verify.gateway_reference == "999002"
+    notif.notify_user.assert_not_awaited()
